@@ -271,7 +271,7 @@ mod tests {
       assert!(!should_set_modem_line("/dev/pts/7", false));
       assert!(should_set_modem_line("/dev/pts/7", true));
     }
-    use std::io::{ErrorKind, Read};
+    use std::io::ErrorKind;
     use std::os::unix::io::AsRawFd;
     use std::time::{Duration, Instant};
 
@@ -340,29 +340,48 @@ mod tests {
       }
     }
 
-    fn read_with_deadline(
-      master: &mut dyn Read,
-      fd: i32,
-      buf: &mut [u8],
-      deadline: Instant,
-    ) -> usize {
+    /// Raw `poll`/`read` on the master fd — `serialport::TTYPort::read` can block past
+    /// `O_NONBLOCK` on macOS because it waits in its own poll loop.
+    fn read_with_deadline(fd: i32, buf: &mut [u8], deadline: Instant) -> usize {
       set_nonblocking(fd);
       loop {
         if Instant::now() >= deadline {
           panic!("timeout waiting for byte on pty master");
         }
-        match master.read(buf) {
-          Ok(0) => {
-            std::thread::sleep(Duration::from_millis(5));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let poll_ms = remaining.as_millis().min(50) as libc::c_int;
+        let mut pfd = libc::pollfd {
+          fd,
+          events: libc::POLLIN,
+          revents: 0,
+        };
+        let poll_ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+        if poll_ret < 0 {
+          let error = std::io::Error::last_os_error();
+          if error.kind() == ErrorKind::Interrupted {
+            continue;
           }
-          Ok(count) => return count,
-          Err(error)
-            if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::TimedOut =>
-          {
-            std::thread::sleep(Duration::from_millis(5));
-          }
-          Err(error) => panic!("read master failed: {error}"),
+          panic!("poll master failed: {error}");
         }
+        if poll_ret == 0 || pfd.revents & libc::POLLIN == 0 {
+          if pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            std::thread::sleep(Duration::from_millis(5));
+          }
+          continue;
+        }
+        let nbytes = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if nbytes < 0 {
+          let error = std::io::Error::last_os_error();
+          if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::Interrupted {
+            continue;
+          }
+          panic!("read master failed: {error}");
+        }
+        if nbytes == 0 {
+          std::thread::sleep(Duration::from_millis(5));
+          continue;
+        }
+        return nbytes as usize;
       }
     }
 
@@ -383,7 +402,7 @@ mod tests {
 
     #[test]
     fn pty_bytes_written_on_opened_port_are_readable_on_master() {
-      let (mut master, slave) = serialport::TTYPort::pair().expect("pty pair");
+      let (master, slave) = serialport::TTYPort::pair().expect("pty pair");
       let path = slave.name().expect("slave path");
       drop(slave);
 
@@ -396,7 +415,7 @@ mod tests {
       let fd = master.as_raw_fd();
       let deadline = Instant::now() + Duration::from_secs(2);
       let mut buf = [0_u8; 1];
-      let nbytes = read_with_deadline(&mut master, fd, &mut buf, deadline);
+      let nbytes = read_with_deadline(fd, &mut buf, deadline);
       assert_eq!(nbytes, 1);
       assert_eq!(buf[0], b'Z');
     }
