@@ -269,8 +269,8 @@ mod tests {
   #[cfg(unix)]
   mod unix {
     use super::super::{apply_modem_lines, SerialOpener};
-    use crate::ports::should_set_modem_line;
     use crate::bridge::{ModemControl, PortOpener};
+    use crate::ports::should_set_modem_line;
     use serialport::SerialPort;
     use std::io::{ErrorKind, Read};
     use std::os::unix::io::AsRawFd;
