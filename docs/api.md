@@ -40,7 +40,8 @@ Current session status. `running` is `false` until `POST /api/sniffer/start` suc
 - `computerPortOpen` / `radioPortOpen`
 - `bytesComputerToRadio` / `bytesRadioToComputer` (bytes the UART delivered, even if the other port is closed)
 - `writeErrors` (dropped or failed forwards)
-- `rts` / `dtr` (the lines applied after open; both default to true)
+- `rts` / `dtr` (requested levels after open; both default to true)
+- `warnings` (modem-line messages from the computer port; empty when RTS/DTR succeeded)
 
 Zero bytes with both ports open means the process never received data on those devices.
 
@@ -69,7 +70,9 @@ Starts a single bridge between two ports. Returns `409` if a session is already 
 }
 ```
 
-`computerPort` is the debug-cable side (computer ↔ sniffer); `radioPort` is the programming-cable side (sniffer ↔ radio). They must be different paths. `baudRate` defaults to 9600. Ports open at 8N1 with RTS/CTS off. RTS and DTR are asserted after open unless the request sets them false.
+`computerPort` is the debug-cable side (computer ↔ sniffer); `radioPort` is the programming-cable side (sniffer ↔ radio). They must be different paths. `baudRate` defaults to 9600. Ports open at 8N1 with RTS/CTS off. RTS and DTR are requested after open unless the request sets them false. On the computer port, RTS/DTR failures are recorded in `warnings` and the port still opens. On the radio port, RTS/DTR failure leaves `radioPortOpen` false.
+
+For same-computer setups (socat, com0com), see [same-computer setup](same-computer.md).
 
 Bytes are counted as soon as the UART delivers them and forwarded to the other port immediately. UI packets coalesce on direction change or after 15 ms idle. The on-disk `SEND` / `RECV` log groups on direction change and is written when the bridge stops.
 

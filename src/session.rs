@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
-use crate::bridge::{BridgeConfig, BridgeEvent, PortOpener, RunningBridge, Side};
+use crate::bridge::{BridgeConfig, BridgeEvent, ModemControl, PortOpener, RunningBridge, Side};
 use crate::logging::Logger;
 use crate::parse::StartRequest;
 
@@ -52,6 +52,7 @@ struct Inner {
   next_id: u64,
   rts: Option<bool>,
   dtr: Option<bool>,
+  warnings: Vec<String>,
   bridge: Option<RunningBridge>,
   last_log: Option<Value>,
   last_stats: Option<crate::bridge::BridgeStats>,
@@ -85,6 +86,7 @@ impl Session {
         next_id: 1,
         rts: None,
         dtr: None,
+        warnings: Vec::new(),
         bridge: None,
         last_log: None,
         last_stats: None,
@@ -150,8 +152,9 @@ impl Session {
       }
     }
 
-    let computer = self.open_side(Side::Computer, &config);
-    let radio = self.open_side(Side::Radio, &config);
+    let (computer, mut warnings) = self.open_side(Side::Computer, &config);
+    let (radio, radio_warnings) = self.open_side(Side::Radio, &config);
+    warnings.extend(radio_warnings);
     let events = Arc::clone(self);
     let bridge = RunningBridge::spawn(
       &config,
@@ -178,6 +181,7 @@ impl Session {
     inner.next_id = 1;
     inner.rts = Some(config.rts);
     inner.dtr = Some(config.dtr);
+    inner.warnings = warnings;
     inner.last_log = None;
     inner.last_stats = None;
     inner.bridge = Some(bridge);
@@ -218,10 +222,14 @@ impl Session {
     self: &Arc<Self>,
     side: Side,
     config: &BridgeConfig,
-  ) -> Option<crate::bridge::PortEnds> {
+  ) -> (Option<crate::bridge::PortEnds>, Vec<String>) {
     let path = match side {
       Side::Computer => config.computer_port.as_str(),
       Side::Radio => config.radio_port.as_str(),
+    };
+    let modem = match side {
+      Side::Computer => ModemControl::BestEffort,
+      Side::Radio => ModemControl::Required,
     };
     self.logger.info(&format!(
       "Opening {} port port={path} baudRate={}",
@@ -231,16 +239,21 @@ impl Session {
 
     match self
       .opener
-      .open(path, config.baud_rate, config.rts, config.dtr)
+      .open(path, config.baud_rate, config.rts, config.dtr, modem)
     {
-      Ok(ends) => {
+      Ok(opened) => {
+        for warning in &opened.warnings {
+          self
+            .logger
+            .warn(&format!("{} port port={path}: {warning}", side.as_str()));
+        }
         self.logger.info(&format!(
           "{} port opened port={path} rts={} dtr={}",
           side.as_str(),
           config.rts,
           config.dtr
         ));
-        Some(ends)
+        (Some(opened.ends), opened.warnings)
       }
       Err(error) => {
         self.logger.error(&format!(
@@ -252,7 +265,7 @@ impl Session {
           "message": error,
           "source": side.as_str(),
         }));
-        None
+        (None, Vec::new())
       }
     }
   }
@@ -352,6 +365,9 @@ fn status_json(inner: &Inner) -> Value {
   if let Some(dtr) = inner.dtr {
     status.insert("dtr".into(), json!(dtr));
   }
+  if inner.rts.is_some() {
+    status.insert("warnings".into(), json!(inner.warnings));
+  }
 
   Value::Object(status)
 }
@@ -359,7 +375,7 @@ fn status_json(inner: &Inner) -> Value {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::bridge::{PortEnds, PortReader, PortWriter};
+  use crate::bridge::{ModemControl, OpenedPort, PortEnds, PortReader, PortWriter};
 
   struct IdleReader;
 
@@ -387,12 +403,97 @@ mod tests {
       _baud_rate: u32,
       _rts: bool,
       _dtr: bool,
-    ) -> Result<PortEnds, String> {
-      Ok(PortEnds {
-        reader: Box::new(IdleReader),
-        writer: Box::new(Sink),
+      _modem: ModemControl,
+    ) -> Result<OpenedPort, String> {
+      Ok(OpenedPort {
+        ends: PortEnds {
+          reader: Box::new(IdleReader),
+          writer: Box::new(Sink),
+        },
+        warnings: Vec::new(),
       })
     }
+  }
+
+  struct ModemLineOpener;
+
+  impl PortOpener for ModemLineOpener {
+    fn open(
+      &self,
+      path: &str,
+      _baud_rate: u32,
+      rts: bool,
+      _dtr: bool,
+      modem: ModemControl,
+    ) -> Result<OpenedPort, String> {
+      if path.contains("computer") && rts {
+        match modem {
+          ModemControl::BestEffort => Ok(OpenedPort {
+            ends: PortEnds {
+              reader: Box::new(IdleReader),
+              writer: Box::new(Sink),
+            },
+            warnings: vec!["RTS failed: simulated".into()],
+          }),
+          ModemControl::Required => Err("RTS failed: simulated".into()),
+        }
+      } else if path.contains("radio") && rts {
+        Err("RTS failed: simulated".into())
+      } else {
+        Ok(OpenedPort {
+          ends: PortEnds {
+            reader: Box::new(IdleReader),
+            writer: Box::new(Sink),
+          },
+          warnings: Vec::new(),
+        })
+      }
+    }
+  }
+
+  #[test]
+  fn computer_modem_warnings_still_start_session() {
+    let session = Session::new(Arc::new(ModemLineOpener), Logger::quiet());
+    let request = StartRequest {
+      computer_port: "/dev/computer".into(),
+      radio_port: "/dev/radio".into(),
+      baud_rate: Some(9600),
+      log_file: Some("modem-warn-test.json".into()),
+      rts: Some(true),
+      dtr: Some(true),
+    };
+
+    let status = session.start(request).unwrap();
+    assert_eq!(status["running"], true);
+    assert_eq!(status["computerPortOpen"], true);
+    assert_eq!(status["radioPortOpen"], false);
+    let warnings = status["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0], "RTS failed: simulated");
+
+    session.stop();
+    let _ = std::fs::remove_file("modem-warn-test.json");
+  }
+
+  #[test]
+  fn radio_modem_failure_leaves_radio_closed() {
+    let session = Session::new(Arc::new(ModemLineOpener), Logger::quiet());
+    let request = StartRequest {
+      computer_port: "/dev/computer-ok".into(),
+      radio_port: "/dev/radio".into(),
+      baud_rate: Some(9600),
+      log_file: Some("modem-radio-test.json".into()),
+      rts: Some(true),
+      dtr: None,
+    };
+
+    let status = session.start(request).unwrap();
+    assert_eq!(status["running"], true);
+    assert_eq!(status["computerPortOpen"], true);
+    assert_eq!(status["radioPortOpen"], false);
+
+    session.stop();
+    let _ = std::fs::remove_file("modem-radio-test.json");
   }
 
   #[test]

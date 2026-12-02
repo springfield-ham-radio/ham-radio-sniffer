@@ -197,7 +197,7 @@ pub async fn serve_from_env() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::bridge::{PortEnds, PortOpener, PortReader, PortWriter};
+  use crate::bridge::{ModemControl, OpenedPort, PortEnds, PortOpener, PortReader, PortWriter};
   use axum::body::Body;
   use http_body_util::BodyExt;
   use tower::ServiceExt;
@@ -228,10 +228,14 @@ mod tests {
       _baud_rate: u32,
       _rts: bool,
       _dtr: bool,
-    ) -> Result<PortEnds, String> {
-      Ok(PortEnds {
-        reader: Box::new(IdleReader),
-        writer: Box::new(Sink),
+      _modem: ModemControl,
+    ) -> Result<OpenedPort, String> {
+      Ok(OpenedPort {
+        ends: PortEnds {
+          reader: Box::new(IdleReader),
+          writer: Box::new(Sink),
+        },
+        warnings: Vec::new(),
       })
     }
   }

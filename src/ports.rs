@@ -1,10 +1,11 @@
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
 use serialport::{DataBits, FlowControl, Parity, SerialPort, SerialPortType, StopBits};
 
-use crate::bridge::{PortEnds, PortReader, PortWriter};
+use crate::bridge::{ModemControl, OpenedPort, PortEnds, PortReader, PortWriter};
 
 /// How long `read` may block while idle so `stop` can be noticed.
 ///
@@ -51,11 +52,72 @@ fn map_port(port: serialport::SerialPortInfo) -> PortInfo {
   info
 }
 
+/// Baud passed to `serialport::new` when opening a POSIX pseudo-terminal.
+///
+/// On macOS, `IOSSIOSPEED` fails on PTYs when baud is non-zero. Session status
+/// still records the requested `baudRate` for the real radio port.
+pub(crate) fn open_baud_rate(path: &str, baud_rate: u32) -> u32 {
+  if is_posix_pty_path(path) {
+    0
+  } else {
+    baud_rate
+  }
+}
+
+pub(crate) fn is_posix_pty_path(path: &str) -> bool {
+  #[cfg(not(unix))]
+  {
+    let _ = path;
+    false
+  }
+  #[cfg(unix)]
+  {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| Path::new(path).to_path_buf());
+    let text = resolved.to_string_lossy();
+    text.starts_with("/dev/pts/") || text.starts_with("/dev/ttys")
+  }
+}
+
+pub(crate) fn apply_modem_lines(
+  port: &mut dyn SerialPort,
+  rts: bool,
+  dtr: bool,
+  modem: ModemControl,
+) -> Result<Vec<String>, String> {
+  let mut warnings = Vec::new();
+
+  if let Err(error) = port.write_request_to_send(rts) {
+    let message = format!("RTS failed: {error}");
+    match modem {
+      ModemControl::Required => return Err(message),
+      ModemControl::BestEffort => warnings.push(message),
+    }
+  }
+
+  if let Err(error) = port.write_data_terminal_ready(dtr) {
+    let message = format!("DTR failed: {error}");
+    match modem {
+      ModemControl::Required => return Err(message),
+      ModemControl::BestEffort => warnings.push(message),
+    }
+  }
+
+  Ok(warnings)
+}
+
 pub struct SerialOpener;
 
 impl crate::bridge::PortOpener for SerialOpener {
-  fn open(&self, path: &str, baud_rate: u32, rts: bool, dtr: bool) -> Result<PortEnds, String> {
-    let mut port = serialport::new(path, baud_rate)
+  fn open(
+    &self,
+    path: &str,
+    baud_rate: u32,
+    rts: bool,
+    dtr: bool,
+    modem: ModemControl,
+  ) -> Result<OpenedPort, String> {
+    let open_baud = open_baud_rate(path, baud_rate);
+    let mut port = serialport::new(path, open_baud)
       .data_bits(DataBits::Eight)
       .parity(Parity::None)
       .stop_bits(StopBits::One)
@@ -64,21 +126,19 @@ impl crate::bridge::PortOpener for SerialOpener {
       .open()
       .map_err(|error| error.to_string())?;
 
-    port
-      .write_request_to_send(rts)
-      .map_err(|error| format!("RTS failed: {error}"))?;
-    port
-      .write_data_terminal_ready(dtr)
-      .map_err(|error| format!("DTR failed: {error}"))?;
+    let warnings = apply_modem_lines(port.as_mut(), rts, dtr, modem)?;
 
     let mut writer = port.try_clone().map_err(|error| error.to_string())?;
     writer
       .set_timeout(Duration::from_secs(2))
       .map_err(|error| error.to_string())?;
 
-    Ok(PortEnds {
-      reader: Box::new(SerialReader { port }),
-      writer: Box::new(SerialWriter { port: writer }),
+    Ok(OpenedPort {
+      ends: PortEnds {
+        reader: Box::new(SerialReader { port }),
+        writer: Box::new(SerialWriter { port: writer }),
+      },
+      warnings,
     })
   }
 }
@@ -106,9 +166,46 @@ impl PortWriter for SerialWriter {
 
 #[cfg(test)]
 mod tests {
+  use super::*;
+  use crate::bridge::{ModemControl, PortOpener};
+
   #[test]
   fn formats_usb_ids_as_four_hex_digits() {
     assert_eq!(format!("{:04x}", 0x0403u16), "0403");
     assert_eq!(format!("{:04x}", 0x6001u16), "6001");
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn apply_modem_required_fails_on_pty() {
+    let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
+    let error = apply_modem_lines(&mut slave, true, true, ModemControl::Required).unwrap_err();
+    assert!(error.starts_with("RTS failed:"));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn apply_modem_best_effort_collects_both_lines_on_pty() {
+    let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
+    let warnings = apply_modem_lines(&mut slave, true, true, ModemControl::BestEffort).unwrap();
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].starts_with("RTS failed:"));
+    assert!(warnings[1].starts_with("DTR failed:"));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn opens_pty_with_modem_warnings() {
+    let (master, slave) = serialport::TTYPort::pair().expect("pty pair");
+    let path = slave.name().expect("slave path");
+    drop(slave);
+
+    let opener = SerialOpener;
+    let opened = opener
+      .open(&path, 9600, true, true, ModemControl::BestEffort)
+      .expect("open pty");
+    assert!(!opened.warnings.is_empty());
+    drop(opened);
+    drop(master);
   }
 }

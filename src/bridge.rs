@@ -79,8 +79,27 @@ pub struct PortEnds {
   pub writer: Box<dyn PortWriter>,
 }
 
+/// Whether failed RTS/DTR ioctls fail the open or become warnings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModemControl {
+  Required,
+  BestEffort,
+}
+
+pub struct OpenedPort {
+  pub ends: PortEnds,
+  pub warnings: Vec<String>,
+}
+
 pub trait PortOpener: Send + Sync {
-  fn open(&self, path: &str, baud_rate: u32, rts: bool, dtr: bool) -> Result<PortEnds, String>;
+  fn open(
+    &self,
+    path: &str,
+    baud_rate: u32,
+    rts: bool,
+    dtr: bool,
+    modem: ModemControl,
+  ) -> Result<OpenedPort, String>;
 }
 
 #[derive(Debug, Clone)]
@@ -321,7 +340,20 @@ fn spawn_reader(
       // only means the port was idle, which lets stop() finish.
       while !shared.shutdown.load(Ordering::SeqCst) {
         match reader.read(&mut buf) {
-          Ok(0) => continue,
+          Ok(0) => {
+            if !shared.shutdown.load(Ordering::SeqCst) {
+              shared.logger.warn(&format!(
+                "{} port peer closed port={}",
+                side.as_str(),
+                shared.path(side)
+              ));
+              on_event(BridgeEvent::Error {
+                message: "serial peer closed".into(),
+                source: side,
+              });
+            }
+            break;
+          }
           Ok(count) => {
             let chunk = buf[..count].to_vec();
             handle_chunk(&shared, side, &chunk, writer.as_mut(), &on_event);
@@ -742,6 +774,46 @@ mod tests {
     assert_eq!(recorded[1].data, vec![0x06]);
     bridge.stop();
     let _ = std::fs::remove_file("sniffer-coalesce-test.json");
+  }
+
+  #[test]
+  fn stops_reader_when_peer_returns_zero_bytes() {
+    struct EofReader;
+
+    impl PortReader for EofReader {
+      fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Ok(0)
+      }
+    }
+
+    struct EofWriter;
+
+    impl PortWriter for EofWriter {
+      fn write_all(&mut self, _buf: &[u8]) -> io::Result<()> {
+        Ok(())
+      }
+    }
+
+    let mut bridge = RunningBridge::spawn(
+      &config(Duration::ZERO, "sniffer-eof-test.json"),
+      Some(PortEnds {
+        reader: Box::new(EofReader),
+        writer: Box::new(EofWriter),
+      }),
+      None,
+      Logger::quiet(),
+      Arc::new(|_event| {}),
+    );
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while bridge.stats().computer_port_open && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(!bridge.stats().computer_port_open);
+    assert!(!bridge.stats().radio_port_open);
+    bridge.stop();
+    let _ = std::fs::remove_file("sniffer-eof-test.json");
   }
 
   #[test]
