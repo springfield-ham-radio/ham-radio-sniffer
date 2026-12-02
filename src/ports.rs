@@ -340,51 +340,6 @@ mod tests {
       }
     }
 
-    /// Raw `poll`/`read` on the master fd — `serialport::TTYPort::read` can block past
-    /// `O_NONBLOCK` on macOS because it waits in its own poll loop.
-    fn read_with_deadline(fd: i32, buf: &mut [u8], deadline: Instant) -> usize {
-      set_nonblocking(fd);
-      loop {
-        if Instant::now() >= deadline {
-          panic!("timeout waiting for byte on pty master");
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let poll_ms = remaining.as_millis().min(50) as libc::c_int;
-        let mut pfd = libc::pollfd {
-          fd,
-          events: libc::POLLIN,
-          revents: 0,
-        };
-        let poll_ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
-        if poll_ret < 0 {
-          let error = std::io::Error::last_os_error();
-          if error.kind() == ErrorKind::Interrupted {
-            continue;
-          }
-          panic!("poll master failed: {error}");
-        }
-        if poll_ret == 0 || pfd.revents & libc::POLLIN == 0 {
-          if pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-            std::thread::sleep(Duration::from_millis(5));
-          }
-          continue;
-        }
-        let nbytes = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if nbytes < 0 {
-          let error = std::io::Error::last_os_error();
-          if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::Interrupted {
-            continue;
-          }
-          panic!("read master failed: {error}");
-        }
-        if nbytes == 0 {
-          std::thread::sleep(Duration::from_millis(5));
-          continue;
-        }
-        return nbytes as usize;
-      }
-    }
-
     #[test]
     fn opens_pty_with_modem_warnings() {
       let (master, slave) = serialport::TTYPort::pair().expect("pty pair");
@@ -400,24 +355,87 @@ mod tests {
       drop(master);
     }
 
-    #[test]
-    fn pty_bytes_written_on_opened_port_are_readable_on_master() {
+    fn write_byte_with_deadline(fd: i32, byte: u8, deadline: Instant) {
+      set_nonblocking(fd);
+      let buf = [byte];
+      loop {
+        if Instant::now() >= deadline {
+          panic!("timeout writing byte to pty");
+        }
+        let nbytes = unsafe { libc::write(fd, buf.as_ptr().cast(), 1) };
+        if nbytes < 0 {
+          let error = std::io::Error::last_os_error();
+          if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::Interrupted {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let poll_ms = remaining.as_millis().min(50) as libc::c_int;
+            let mut pfd = libc::pollfd {
+              fd,
+              events: libc::POLLOUT,
+              revents: 0,
+            };
+            let _ = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+            continue;
+          }
+          panic!("write failed: {error}");
+        }
+        if nbytes == 1 {
+          return;
+        }
+      }
+    }
+
+    fn pty_bytes_written_on_opened_port_are_readable_on_master_body() {
+      use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+
       let (master, slave) = serialport::TTYPort::pair().expect("pty pair");
       let path = slave.name().expect("slave path");
       drop(slave);
 
       let opener = SerialOpener;
-      let mut opened = opener
+      let opened = opener
         .open(&path, 9600, false, false, ModemControl::Required)
         .expect("open pty");
 
-      opened.ends.writer.write_all(b"Z").expect("write slave");
-      let fd = master.as_raw_fd();
       let deadline = Instant::now() + Duration::from_secs(2);
-      let mut buf = [0_u8; 1];
-      let nbytes = read_with_deadline(fd, &mut buf, deadline);
-      assert_eq!(nbytes, 1);
-      assert_eq!(buf[0], b'Z');
+      write_byte_with_deadline(master.as_raw_fd(), b'Z', deadline);
+
+      let mut reader = opened.ends.reader;
+      let (read_tx, read_rx) = sync_channel(1);
+      std::thread::spawn(move || {
+        let mut buf = [0_u8; 1];
+        let result = reader.read(&mut buf);
+        let _ = read_tx.send((result, buf));
+      });
+
+      let wait = deadline.saturating_duration_since(Instant::now());
+      match read_rx.recv_timeout(wait) {
+        Ok((Ok(1), buf)) => assert_eq!(buf[0], b'Z'),
+        Ok((Ok(n), _)) => panic!("unexpected read size {n}"),
+        Ok((Err(error), _)) => panic!("read on opened slave failed: {error}"),
+        Err(RecvTimeoutError::Timeout) => panic!("timeout waiting for byte on opened slave"),
+        Err(RecvTimeoutError::Disconnected) => panic!("opened-slave read thread exited early"),
+      }
+    }
+
+    #[test]
+    fn pty_bytes_written_on_opened_port_are_readable_on_master() {
+      use std::panic::{catch_unwind, AssertUnwindSafe};
+      use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+
+      let (done_tx, done_rx) = sync_channel(1);
+      std::thread::spawn(move || {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+          pty_bytes_written_on_opened_port_are_readable_on_master_body();
+        }));
+        let _ = done_tx.send(result);
+      });
+
+      match done_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => {}
+        Ok(Err(payload)) => std::panic::resume_unwind(payload),
+        Err(RecvTimeoutError::Timeout) => panic!("pty loopback test hung after 5s"),
+        Err(RecvTimeoutError::Disconnected) => panic!("pty loopback test thread exited early"),
+      }
     }
   }
 }
