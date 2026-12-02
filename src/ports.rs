@@ -1,5 +1,4 @@
 use std::io::{self, Read, Write};
-use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -72,7 +71,8 @@ pub(crate) fn is_posix_pty_path(path: &str) -> bool {
   }
   #[cfg(unix)]
   {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| Path::new(path).to_path_buf());
+    let resolved =
+      std::fs::canonicalize(path).unwrap_or_else(|_| std::path::Path::new(path).to_path_buf());
     let text = resolved.to_string_lossy();
     text.starts_with("/dev/pts/") || text.starts_with("/dev/ttys")
   }
