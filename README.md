@@ -4,7 +4,7 @@ Headless serial bridge for clone-protocol traffic. Sit it between the computer a
 
 The process is one Rust binary. It opens serial ports with the [`serialport`](https://crates.io/crates/serialport) crate (4.10.1). Control it from HamBench (**Radio → Sniffer**) or any HTTP client. The CLI remains available for terminal use.
 
-Docs: [Sniffer user guide](https://springfield-ham-radio.github.io/ham-radio-docs/guide/sniffer.html) · [HTTP API](docs/api.md)
+Docs: [Sniffer user guide](https://springfield-ham-radio.github.io/ham-radio-docs/guide/sniffer.html) · [HTTP API](docs/api.md) · [Same-computer setup](docs/same-computer.md)
 
 ## Requirements
 
@@ -28,9 +28,18 @@ The API listens on [http://127.0.0.1:3010](http://127.0.0.1:3010). `HOST` and `P
 
 `/api/health` reports the crate version from `Cargo.toml`.
 
-## Linux ARM64
+## Same computer as the programming app
 
-CI builds `ham-radio-sniffer-linux-aarch64` on `ubuntu-22.04-arm` and uploads it as an artifact. HamBench copies that binary when it installs the sniffer onto a Raspberry Pi.
+Use a virtual serial pair so vendor software talks to one end and the sniffer uses the other as `computerPort`, with the USB programming cable on `radioPort`. See [docs/same-computer.md](docs/same-computer.md) for socat (macOS/Linux), com0com (Windows), naming ports, and loopback smoke tests.
+
+## CI binaries
+
+CI builds on Linux (x64 and ARM64), Windows, and macOS. Artifacts:
+
+- `ham-radio-sniffer-linux-aarch64` (Raspberry Pi / HamBench remote install)
+- `ham-radio-sniffer-windows-x64` (contains `ham-radio-sniffer-windows-x64.exe`)
+
+HamBench copies the ARM64 binary when it installs the sniffer onto a Raspberry Pi.
 
 ## License
 

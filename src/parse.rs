@@ -8,6 +8,7 @@ pub struct StartRequest {
   pub log_file: Option<String>,
   pub rts: Option<bool>,
   pub dtr: Option<bool>,
+  pub best_effort_modem: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub fn parse_start_request(body: &Value) -> Result<StartRequest, StartRequestErr
     log_file: read_optional_string(record.get("logFile"), "logFile")?,
     rts: read_optional_bool(record.get("rts"), "rts")?,
     dtr: read_optional_bool(record.get("dtr"), "dtr")?,
+    best_effort_modem: read_optional_bool(record.get("bestEffortModem"), "bestEffortModem")?,
   })
 }
 
@@ -143,8 +145,20 @@ mod tests {
         log_file: Some("capture.json".into()),
         rts: None,
         dtr: None,
+        best_effort_modem: None,
       }
     );
+  }
+
+  #[test]
+  fn accepts_best_effort_modem() {
+    let request = parse_start_request(&json!({
+      "computerPort": "/tmp/a",
+      "radioPort": "/tmp/b",
+      "bestEffortModem": true,
+    }))
+    .unwrap();
+    assert_eq!(request.best_effort_modem, Some(true));
   }
 
   #[test]

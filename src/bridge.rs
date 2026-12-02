@@ -79,8 +79,30 @@ pub struct PortEnds {
   pub writer: Box<dyn PortWriter>,
 }
 
+/// Whether failed RTS/DTR ioctls fail the open or become warnings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModemControl {
+  Required,
+  BestEffort,
+}
+
+pub struct OpenedPort {
+  pub ends: PortEnds,
+  pub warnings: Vec<String>,
+  /// `applied` / `warned` / `off` from SerialOpener; `None` for test openers.
+  pub rts_modem_log: Option<&'static str>,
+  pub dtr_modem_log: Option<&'static str>,
+}
+
 pub trait PortOpener: Send + Sync {
-  fn open(&self, path: &str, baud_rate: u32, rts: bool, dtr: bool) -> Result<PortEnds, String>;
+  fn open(
+    &self,
+    path: &str,
+    baud_rate: u32,
+    rts: bool,
+    dtr: bool,
+    modem: ModemControl,
+  ) -> Result<OpenedPort, String>;
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +113,9 @@ pub struct BridgeConfig {
   pub log_file: String,
   pub rts: bool,
   pub dtr: bool,
+  pub best_effort_modem: bool,
+  pub hangup_on_zero_read_computer: bool,
+  pub hangup_on_zero_read_radio: bool,
   pub packet_idle: Duration,
 }
 
@@ -102,14 +127,19 @@ impl BridgeConfig {
     log_file: Option<String>,
     rts: Option<bool>,
     dtr: Option<bool>,
+    best_effort_modem: Option<bool>,
   ) -> Self {
+    let best_effort_modem = best_effort_modem.unwrap_or(false);
     Self {
-      computer_port,
-      radio_port,
+      computer_port: computer_port.clone(),
+      radio_port: radio_port.clone(),
       baud_rate: baud_rate.unwrap_or(DEFAULT_BAUD),
       log_file: log_file.unwrap_or_else(|| crate::serial_log::default_log_path(SystemTime::now())),
       rts: rts.unwrap_or(true),
       dtr: dtr.unwrap_or(true),
+      best_effort_modem,
+      hangup_on_zero_read_computer: crate::ports::is_virtual_serial_path(&computer_port),
+      hangup_on_zero_read_radio: crate::ports::is_virtual_serial_path(&radio_port),
       packet_idle: DEFAULT_PACKET_IDLE,
     }
   }
@@ -130,6 +160,8 @@ struct Shared {
   packet_idle: Duration,
   computer_port: String,
   radio_port: String,
+  hangup_on_zero_read_computer: bool,
+  hangup_on_zero_read_radio: bool,
   bytes_computer_to_radio: AtomicU64,
   bytes_radio_to_computer: AtomicU64,
   write_errors: AtomicU64,
@@ -173,6 +205,8 @@ impl RunningBridge {
       packet_idle: config.packet_idle,
       computer_port: config.computer_port.clone(),
       radio_port: config.radio_port.clone(),
+      hangup_on_zero_read_computer: config.hangup_on_zero_read_computer,
+      hangup_on_zero_read_radio: config.hangup_on_zero_read_radio,
       bytes_computer_to_radio: AtomicU64::new(0),
       bytes_radio_to_computer: AtomicU64::new(0),
       write_errors: AtomicU64::new(0),
@@ -321,7 +355,27 @@ fn spawn_reader(
       // only means the port was idle, which lets stop() finish.
       while !shared.shutdown.load(Ordering::SeqCst) {
         match reader.read(&mut buf) {
-          Ok(0) => continue,
+          Ok(0) => {
+            let hangup = match side {
+              Side::Computer => shared.hangup_on_zero_read_computer,
+              Side::Radio => shared.hangup_on_zero_read_radio,
+            };
+            if hangup {
+              if !shared.shutdown.load(Ordering::SeqCst) {
+                shared.logger.warn(&format!(
+                  "{} port peer closed port={}",
+                  side.as_str(),
+                  shared.path(side)
+                ));
+                on_event(BridgeEvent::Error {
+                  message: "serial peer closed".into(),
+                  source: side,
+                });
+              }
+              break;
+            }
+            continue;
+          }
           Ok(count) => {
             let chunk = buf[..count].to_vec();
             handle_chunk(&shared, side, &chunk, writer.as_mut(), &on_event);
@@ -654,6 +708,9 @@ mod tests {
       log_file: log_file.into(),
       rts: true,
       dtr: true,
+      best_effort_modem: false,
+      hangup_on_zero_read_computer: false,
+      hangup_on_zero_read_radio: false,
       packet_idle: idle,
     }
   }
@@ -742,6 +799,50 @@ mod tests {
     assert_eq!(recorded[1].data, vec![0x06]);
     bridge.stop();
     let _ = std::fs::remove_file("sniffer-coalesce-test.json");
+  }
+
+  #[test]
+  fn stops_reader_when_peer_returns_zero_bytes() {
+    struct EofReader;
+
+    impl PortReader for EofReader {
+      fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Ok(0)
+      }
+    }
+
+    struct EofWriter;
+
+    impl PortWriter for EofWriter {
+      fn write_all(&mut self, _buf: &[u8]) -> io::Result<()> {
+        Ok(())
+      }
+    }
+
+    let mut eof_config = config(Duration::ZERO, "sniffer-eof-test.json");
+    eof_config.computer_port = "/dev/pts/42".into();
+    eof_config.hangup_on_zero_read_computer = true;
+
+    let mut bridge = RunningBridge::spawn(
+      &eof_config,
+      Some(PortEnds {
+        reader: Box::new(EofReader),
+        writer: Box::new(EofWriter),
+      }),
+      None,
+      Logger::quiet(),
+      Arc::new(|_event| {}),
+    );
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while bridge.stats().computer_port_open && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(!bridge.stats().computer_port_open);
+    assert!(!bridge.stats().radio_port_open);
+    bridge.stop();
+    let _ = std::fs::remove_file("sniffer-eof-test.json");
   }
 
   #[test]

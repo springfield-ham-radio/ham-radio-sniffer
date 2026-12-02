@@ -12,6 +12,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -24,9 +25,45 @@ jobs:
       - run: cargo test
       - run: cargo build --release
 
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+      - name: Stage the Windows binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/ham-radio-sniffer.exe dist/ham-radio-sniffer-windows-x64.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ham-radio-sniffer-windows-x64
+          path: dist/ham-radio-sniffer-windows-x64.exe
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+
   # Bookworm-era glibc, same Ubuntu release as the HamBench Raspberry Pi build.
   linux-arm64:
     runs-on: ubuntu-22.04-arm
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

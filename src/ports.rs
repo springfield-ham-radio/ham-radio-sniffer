@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serialport::{DataBits, FlowControl, Parity, SerialPort, SerialPortType, StopBits};
 
-use crate::bridge::{PortEnds, PortReader, PortWriter};
+use crate::bridge::{ModemControl, OpenedPort, PortEnds, PortReader, PortWriter};
 
 /// How long `read` may block while idle so `stop` can be noticed.
 ///
@@ -51,11 +51,156 @@ fn map_port(port: serialport::SerialPortInfo) -> PortInfo {
   info
 }
 
+/// Baud passed to `serialport::new` when opening a POSIX pseudo-terminal.
+///
+/// On macOS, `IOSSIOSPEED` fails on PTYs when baud is non-zero. Session status
+/// still records the requested `baudRate` for the real radio port.
+pub(crate) fn open_baud_rate(path: &str, baud_rate: u32) -> u32 {
+  if is_posix_pty_path(path) {
+    0
+  } else {
+    baud_rate
+  }
+}
+
+/// True for POSIX PTY device paths (socat slaves). Used for open baud and `read(0)` hangup.
+pub fn is_virtual_serial_path(path: &str) -> bool {
+  is_posix_pty_path(path)
+}
+
+pub(crate) fn is_posix_pty_path(path: &str) -> bool {
+  #[cfg(not(unix))]
+  {
+    let _ = path;
+    false
+  }
+  #[cfg(unix)]
+  {
+    let resolved =
+      std::fs::canonicalize(path).unwrap_or_else(|_| std::path::Path::new(path).to_path_buf());
+    let text = resolved.to_string_lossy();
+    text.starts_with("/dev/pts/") || text.starts_with("/dev/ttys")
+  }
+}
+
+#[derive(Debug)]
+pub(crate) struct ModemApplyResult {
+  pub warnings: Vec<String>,
+  pub rts_modem_log: &'static str,
+  pub dtr_modem_log: &'static str,
+}
+
+/// Whether to call the kernel ioctl for this line. POSIX PTYs skip false clears.
+pub(crate) fn should_set_modem_line(path: &str, requested: bool) -> bool {
+  requested || !is_posix_pty_path(path)
+}
+
+fn apply_one_modem_line(
+  line_name: &str,
+  requested: bool,
+  apply: impl FnOnce(bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>>,
+  modem: ModemControl,
+) -> Result<(&'static str, Vec<String>), String> {
+  if !requested {
+    match apply(false) {
+      Ok(()) => return Ok(("off", Vec::new())),
+      Err(error) => {
+        let message = format!("{line_name} failed: {error}");
+        return match modem {
+          ModemControl::Required => Err(message),
+          ModemControl::BestEffort => Ok(("warned", vec![message])),
+        };
+      }
+    }
+  }
+
+  match apply(true) {
+    Ok(()) => Ok(("applied", Vec::new())),
+    Err(error) => {
+      let message = format!("{line_name} failed: {error}");
+      match modem {
+        ModemControl::Required => Err(message),
+        ModemControl::BestEffort => Ok(("warned", vec![message])),
+      }
+    }
+  }
+}
+
+pub(crate) fn apply_modem_lines(
+  path: &str,
+  port: &mut dyn SerialPort,
+  rts: bool,
+  dtr: bool,
+  modem: ModemControl,
+) -> Result<ModemApplyResult, String> {
+  let mut warnings = Vec::new();
+
+  let (rts_log, rts_warnings) = if should_set_modem_line(path, rts) {
+    apply_one_modem_line(
+      "RTS",
+      rts,
+      |value| port.write_request_to_send(value).map_err(|e| e.into()),
+      modem,
+    )?
+  } else {
+    ("off", Vec::new())
+  };
+  warnings.extend(rts_warnings);
+
+  let (dtr_log, dtr_warnings) = if should_set_modem_line(path, dtr) {
+    apply_one_modem_line(
+      "DTR",
+      dtr,
+      |value| port.write_data_terminal_ready(value).map_err(|e| e.into()),
+      modem,
+    )?
+  } else {
+    ("off", Vec::new())
+  };
+  warnings.extend(dtr_warnings);
+
+  Ok(ModemApplyResult {
+    warnings,
+    rts_modem_log: rts_log,
+    dtr_modem_log: dtr_log,
+  })
+}
+
+pub fn format_modem_line(requested: bool, failed: bool) -> &'static str {
+  if !requested {
+    "off"
+  } else if failed {
+    "warned"
+  } else {
+    "applied"
+  }
+}
+
+pub fn modem_warnings_failed_rts(warnings: &[String]) -> bool {
+  warnings
+    .iter()
+    .any(|warning| warning.starts_with("RTS failed"))
+}
+
+pub fn modem_warnings_failed_dtr(warnings: &[String]) -> bool {
+  warnings
+    .iter()
+    .any(|warning| warning.starts_with("DTR failed"))
+}
+
 pub struct SerialOpener;
 
 impl crate::bridge::PortOpener for SerialOpener {
-  fn open(&self, path: &str, baud_rate: u32, rts: bool, dtr: bool) -> Result<PortEnds, String> {
-    let mut port = serialport::new(path, baud_rate)
+  fn open(
+    &self,
+    path: &str,
+    baud_rate: u32,
+    rts: bool,
+    dtr: bool,
+    modem: ModemControl,
+  ) -> Result<OpenedPort, String> {
+    let open_baud = open_baud_rate(path, baud_rate);
+    let mut port = serialport::new(path, open_baud)
       .data_bits(DataBits::Eight)
       .parity(Parity::None)
       .stop_bits(StopBits::One)
@@ -64,21 +209,21 @@ impl crate::bridge::PortOpener for SerialOpener {
       .open()
       .map_err(|error| error.to_string())?;
 
-    port
-      .write_request_to_send(rts)
-      .map_err(|error| format!("RTS failed: {error}"))?;
-    port
-      .write_data_terminal_ready(dtr)
-      .map_err(|error| format!("DTR failed: {error}"))?;
+    let applied = apply_modem_lines(path, port.as_mut(), rts, dtr, modem)?;
 
     let mut writer = port.try_clone().map_err(|error| error.to_string())?;
     writer
       .set_timeout(Duration::from_secs(2))
       .map_err(|error| error.to_string())?;
 
-    Ok(PortEnds {
-      reader: Box::new(SerialReader { port }),
-      writer: Box::new(SerialWriter { port: writer }),
+    Ok(OpenedPort {
+      ends: PortEnds {
+        reader: Box::new(SerialReader { port }),
+        writer: Box::new(SerialWriter { port: writer }),
+      },
+      warnings: applied.warnings,
+      rts_modem_log: Some(applied.rts_modem_log),
+      dtr_modem_log: Some(applied.dtr_modem_log),
     })
   }
 }
@@ -110,5 +255,187 @@ mod tests {
   fn formats_usb_ids_as_four_hex_digits() {
     assert_eq!(format!("{:04x}", 0x0403u16), "0403");
     assert_eq!(format!("{:04x}", 0x6001u16), "6001");
+  }
+
+  #[cfg(unix)]
+  mod unix {
+    use super::super::{apply_modem_lines, SerialOpener};
+    use crate::bridge::{ModemControl, PortOpener};
+    use crate::ports::should_set_modem_line;
+    use serialport::SerialPort;
+
+    #[test]
+    fn should_set_modem_line_only_skips_false_on_posix_pty_paths() {
+      assert!(should_set_modem_line("/dev/ttyUSB0", false));
+      assert!(should_set_modem_line("/dev/ttyUSB0", true));
+      assert!(!should_set_modem_line("/dev/pts/7", false));
+      assert!(should_set_modem_line("/dev/pts/7", true));
+    }
+    use std::io::ErrorKind;
+    use std::os::unix::io::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn apply_modem_required_fails_on_pty() {
+      let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
+      let path = slave.name().expect("pty path");
+      let error =
+        apply_modem_lines(&path, &mut slave, true, true, ModemControl::Required).unwrap_err();
+      assert!(error.starts_with("RTS failed:"));
+    }
+
+    #[test]
+    fn apply_modem_best_effort_collects_both_lines_on_pty() {
+      let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
+      let path = slave.name().expect("pty path");
+      let applied =
+        apply_modem_lines(&path, &mut slave, true, true, ModemControl::BestEffort).unwrap();
+      assert_eq!(applied.warnings.len(), 2);
+      assert!(applied.warnings[0].starts_with("RTS failed:"));
+      assert!(applied.warnings[1].starts_with("DTR failed:"));
+    }
+
+    #[test]
+    fn posix_pty_skips_false_modem_ioctls() {
+      let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
+      let path = slave.name().expect("pty path");
+      assert!(!should_set_modem_line(&path, false));
+      let applied =
+        apply_modem_lines(&path, &mut slave, false, false, ModemControl::Required).unwrap();
+      assert!(applied.warnings.is_empty());
+      assert_eq!(applied.rts_modem_log, "off");
+      assert_eq!(applied.dtr_modem_log, "off");
+    }
+
+    #[test]
+    fn non_posix_path_name_attempts_false_rts_ioctl() {
+      let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
+      assert!(should_set_modem_line("/dev/ttyUSB0", false));
+      match apply_modem_lines(
+        "/dev/ttyUSB0",
+        &mut slave,
+        false,
+        false,
+        ModemControl::Required,
+      ) {
+        Ok(applied) => {
+          assert_eq!(applied.rts_modem_log, "off");
+          assert_eq!(applied.dtr_modem_log, "off");
+        }
+        Err(error) => {
+          assert!(
+            error.starts_with("RTS failed:") || error.starts_with("DTR failed:"),
+            "expected modem ioctl attempt, got {error}"
+          );
+        }
+      }
+    }
+
+    fn set_nonblocking(fd: i32) {
+      unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        assert!(flags >= 0, "fcntl F_GETFL failed");
+        let status = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        assert_eq!(status, 0, "fcntl F_SETFL O_NONBLOCK failed");
+      }
+    }
+
+    #[test]
+    fn opens_pty_with_modem_warnings() {
+      let (master, slave) = serialport::TTYPort::pair().expect("pty pair");
+      let path = slave.name().expect("slave path");
+      drop(slave);
+
+      let opener = SerialOpener;
+      let opened = opener
+        .open(&path, 9600, true, true, ModemControl::BestEffort)
+        .expect("open pty");
+      assert!(!opened.warnings.is_empty());
+      drop(opened);
+      drop(master);
+    }
+
+    fn write_byte_with_deadline(fd: i32, byte: u8, deadline: Instant) {
+      set_nonblocking(fd);
+      let buf = [byte];
+      loop {
+        if Instant::now() >= deadline {
+          panic!("timeout writing byte to pty");
+        }
+        let nbytes = unsafe { libc::write(fd, buf.as_ptr().cast(), 1) };
+        if nbytes < 0 {
+          let error = std::io::Error::last_os_error();
+          if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::Interrupted {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let poll_ms = remaining.as_millis().min(50) as libc::c_int;
+            let mut pfd = libc::pollfd {
+              fd,
+              events: libc::POLLOUT,
+              revents: 0,
+            };
+            let _ = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+            continue;
+          }
+          panic!("write failed: {error}");
+        }
+        if nbytes == 1 {
+          return;
+        }
+      }
+    }
+
+    fn pty_bytes_written_on_opened_port_are_readable_on_master_body() {
+      use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+
+      let (master, slave) = serialport::TTYPort::pair().expect("pty pair");
+      let path = slave.name().expect("slave path");
+      drop(slave);
+
+      let opener = SerialOpener;
+      let opened = opener
+        .open(&path, 9600, false, false, ModemControl::Required)
+        .expect("open pty");
+
+      let deadline = Instant::now() + Duration::from_secs(2);
+      write_byte_with_deadline(master.as_raw_fd(), b'Z', deadline);
+
+      let mut reader = opened.ends.reader;
+      let (read_tx, read_rx) = sync_channel(1);
+      std::thread::spawn(move || {
+        let mut buf = [0_u8; 1];
+        let result = reader.read(&mut buf);
+        let _ = read_tx.send((result, buf));
+      });
+
+      let wait = deadline.saturating_duration_since(Instant::now());
+      match read_rx.recv_timeout(wait) {
+        Ok((Ok(1), buf)) => assert_eq!(buf[0], b'Z'),
+        Ok((Ok(n), _)) => panic!("unexpected read size {n}"),
+        Ok((Err(error), _)) => panic!("read on opened slave failed: {error}"),
+        Err(RecvTimeoutError::Timeout) => panic!("timeout waiting for byte on opened slave"),
+        Err(RecvTimeoutError::Disconnected) => panic!("opened-slave read thread exited early"),
+      }
+    }
+
+    #[test]
+    fn pty_bytes_written_on_opened_port_are_readable_on_master() {
+      use std::panic::{catch_unwind, AssertUnwindSafe};
+      use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+
+      let (done_tx, done_rx) = sync_channel(1);
+      std::thread::spawn(move || {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+          pty_bytes_written_on_opened_port_are_readable_on_master_body();
+        }));
+        let _ = done_tx.send(result);
+      });
+
+      match done_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => {}
+        Ok(Err(payload)) => std::panic::resume_unwind(payload),
+        Err(RecvTimeoutError::Timeout) => panic!("pty loopback test hung after 5s"),
+        Err(RecvTimeoutError::Disconnected) => panic!("pty loopback test thread exited early"),
+      }
+    }
   }
 }

@@ -22,6 +22,7 @@ pub struct BridgeArgs {
   pub log_file: Option<String>,
   pub rts: bool,
   pub dtr: bool,
+  pub best_effort_modem: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
@@ -48,6 +49,7 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
   let mut log_file = None;
   let mut rts = true;
   let mut dtr = true;
+  let mut best_effort_modem = false;
   let mut index = 2;
 
   while index < args.len() {
@@ -65,6 +67,10 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
       }
       "--no-dtr" => {
         dtr = false;
+        index += 1;
+      }
+      "--best-effort-modem" => {
+        best_effort_modem = true;
         index += 1;
       }
       other => {
@@ -88,11 +94,12 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
     log_file,
     rts,
     dtr,
+    best_effort_modem,
   }))
 }
 
 pub fn print_usage() {
-  println!("Usage: ham-radio-sniffer <computer-port> <radio-port> [baud-rate] [--log-file <filename>] [--no-rts] [--no-dtr]");
+  println!("Usage: ham-radio-sniffer <computer-port> <radio-port> [baud-rate] [--log-file <filename>] [--no-rts] [--no-dtr] [--best-effort-modem]");
   println!("       ham-radio-sniffer --list-ports");
   println!("       ham-radio-sniffer --version");
   println!();
@@ -106,6 +113,7 @@ pub fn print_usage() {
   println!("  ham-radio-sniffer /dev/ttyS0 /dev/ttyUSB0 9600");
   println!("  ham-radio-sniffer /dev/ttyS0 /dev/ttyUSB0 9600 --log-file my-sniffer.json");
   println!("  ham-radio-sniffer /dev/ttyS0 /dev/ttyUSB0 9600 --no-rts");
+  println!("  ham-radio-sniffer /tmp/pair-a /tmp/pair-b 9600 --best-effort-modem");
 }
 
 /// Run a CLI command. Returns the process exit code.
@@ -150,6 +158,7 @@ fn run_bridge(args: BridgeArgs) -> i32 {
     log_file: args.log_file,
     rts: Some(args.rts),
     dtr: Some(args.dtr),
+    best_effort_modem: Some(args.best_effort_modem),
   };
 
   if let Err(error) = session.start(request) {
@@ -198,6 +207,28 @@ mod tests {
         log_file: Some("cap.json".into()),
         rts: false,
         dtr: false,
+        best_effort_modem: false,
+      })
+    );
+  }
+
+  #[test]
+  fn parses_best_effort_modem_flag() {
+    let args = vec![
+      "/tmp/a".into(),
+      "/tmp/b".into(),
+      "--best-effort-modem".into(),
+    ];
+    assert_eq!(
+      parse_args(&args).unwrap(),
+      CliCommand::Bridge(BridgeArgs {
+        computer_port: "/tmp/a".into(),
+        radio_port: "/tmp/b".into(),
+        baud_rate: 9600,
+        log_file: None,
+        rts: true,
+        dtr: true,
+        best_effort_modem: true,
       })
     );
   }
