@@ -41,7 +41,8 @@ Current session status. `running` is `false` until `POST /api/sniffer/start` suc
 - `bytesComputerToRadio` / `bytesRadioToComputer` (bytes the UART delivered, even if the other port is closed)
 - `writeErrors` (dropped or failed forwards)
 - `rts` / `dtr` (requested levels after open; both default to true)
-- `warnings` (modem-line messages from the computer port; empty when RTS/DTR succeeded)
+- `warnings` (modem-line messages from ports that opened with RTS/DTR failures; empty when both sides applied RTS/DTR)
+- `bestEffortModem` (when true, both ports use best-effort RTS/DTR; present after start when the flag was set)
 
 Zero bytes with both ports open means the process never received data on those devices.
 
@@ -66,11 +67,12 @@ Starts a single bridge between two ports. Returns `409` if a session is already 
   "baudRate": 9600,
   "logFile": "optional-capture.json",
   "rts": true,
-  "dtr": true
+  "dtr": true,
+  "bestEffortModem": false
 }
 ```
 
-`computerPort` is the debug-cable side (computer ↔ sniffer); `radioPort` is the programming-cable side (sniffer ↔ radio). They must be different paths. `baudRate` defaults to 9600. Ports open at 8N1 with RTS/CTS off. RTS and DTR are requested after open unless the request sets them false. On the computer port, RTS/DTR failures are recorded in `warnings` and the port still opens. On the radio port, RTS/DTR failure leaves `radioPortOpen` false.
+`computerPort` is the debug-cable side (computer ↔ sniffer); `radioPort` is the programming-cable side (sniffer ↔ radio). They must be different paths. `baudRate` defaults to 9600. Ports open at 8N1 with RTS/CTS off. RTS and DTR are requested after open unless the request sets them false. On the computer port, RTS/DTR failures are recorded in `warnings` and the port still opens. On the radio port, RTS/DTR failure leaves `radioPortOpen` false unless `bestEffortModem` is true (then failures are warnings and both sides may stay open).
 
 For same-computer setups (socat, com0com), see [same-computer setup](same-computer.md).
 
@@ -102,7 +104,7 @@ Server-sent events stream. Each `message` is JSON:
 
 ```bash
 ham-radio-sniffer --list-ports
-ham-radio-sniffer <computer-port> <radio-port> [baud-rate] [--log-file <filename>] [--no-rts] [--no-dtr]
+ham-radio-sniffer <computer-port> <radio-port> [baud-rate] [--log-file <filename>] [--no-rts] [--no-dtr] [--best-effort-modem]
 ham-radio-sniffer --version
 ```
 

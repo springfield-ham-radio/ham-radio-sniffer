@@ -37,7 +37,7 @@ Use a virtual serial pair so vendor software talks to one end and the sniffer us
 CI builds on Linux (x64 and ARM64), Windows, and macOS. Artifacts:
 
 - `ham-radio-sniffer-linux-aarch64` (Raspberry Pi / HamBench remote install)
-- `ham-radio-sniffer-windows-x64.exe`
+- `ham-radio-sniffer-windows-x64` (contains `ham-radio-sniffer-windows-x64.exe`)
 
 HamBench copies the ARM64 binary when it installs the sniffer onto a Raspberry Pi.
 

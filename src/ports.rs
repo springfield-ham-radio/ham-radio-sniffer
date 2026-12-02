@@ -63,6 +63,11 @@ pub(crate) fn open_baud_rate(path: &str, baud_rate: u32) -> u32 {
   }
 }
 
+/// True for POSIX PTY device paths (socat slaves). Used for open baud and `read(0)` hangup.
+pub fn is_virtual_serial_path(path: &str) -> bool {
+  is_posix_pty_path(path)
+}
+
 pub(crate) fn is_posix_pty_path(path: &str) -> bool {
   #[cfg(not(unix))]
   {
@@ -86,23 +91,49 @@ pub(crate) fn apply_modem_lines(
 ) -> Result<Vec<String>, String> {
   let mut warnings = Vec::new();
 
-  if let Err(error) = port.write_request_to_send(rts) {
-    let message = format!("RTS failed: {error}");
-    match modem {
-      ModemControl::Required => return Err(message),
-      ModemControl::BestEffort => warnings.push(message),
+  if rts {
+    if let Err(error) = port.write_request_to_send(true) {
+      let message = format!("RTS failed: {error}");
+      match modem {
+        ModemControl::Required => return Err(message),
+        ModemControl::BestEffort => warnings.push(message),
+      }
     }
   }
 
-  if let Err(error) = port.write_data_terminal_ready(dtr) {
-    let message = format!("DTR failed: {error}");
-    match modem {
-      ModemControl::Required => return Err(message),
-      ModemControl::BestEffort => warnings.push(message),
+  if dtr {
+    if let Err(error) = port.write_data_terminal_ready(true) {
+      let message = format!("DTR failed: {error}");
+      match modem {
+        ModemControl::Required => return Err(message),
+        ModemControl::BestEffort => warnings.push(message),
+      }
     }
   }
 
   Ok(warnings)
+}
+
+pub fn format_modem_line(requested: bool, failed: bool) -> &'static str {
+  if !requested {
+    "off"
+  } else if failed {
+    "warned"
+  } else {
+    "applied"
+  }
+}
+
+pub fn modem_warnings_failed_rts(warnings: &[String]) -> bool {
+  warnings
+    .iter()
+    .any(|warning| warning.starts_with("RTS failed"))
+}
+
+pub fn modem_warnings_failed_dtr(warnings: &[String]) -> bool {
+  warnings
+    .iter()
+    .any(|warning| warning.starts_with("DTR failed"))
 }
 
 pub struct SerialOpener;
@@ -194,6 +225,9 @@ mod tests {
       assert!(warnings[1].starts_with("DTR failed:"));
     }
 
+    use std::io::Read;
+    use std::time::Duration;
+
     #[test]
     fn opens_pty_with_modem_warnings() {
       let (master, slave) = serialport::TTYPort::pair().expect("pty pair");
@@ -207,6 +241,25 @@ mod tests {
       assert!(!opened.warnings.is_empty());
       drop(opened);
       drop(master);
+    }
+
+    #[test]
+    fn pty_bytes_written_on_opened_port_are_readable_on_master() {
+      let (mut master, slave) = serialport::TTYPort::pair().expect("pty pair");
+      let path = slave.name().expect("slave path");
+      drop(slave);
+
+      let opener = SerialOpener;
+      let mut opened = opener
+        .open(&path, 9600, false, false, ModemControl::Required)
+        .expect("open pty");
+
+      opened.ends.writer.write_all(b"Z").expect("write slave");
+      master.set_timeout(Duration::from_secs(2)).expect("timeout");
+      let mut buf = [0_u8; 1];
+      let nbytes = master.read(&mut buf).expect("read master");
+      assert_eq!(nbytes, 1);
+      assert_eq!(buf[0], b'Z');
     }
   }
 }

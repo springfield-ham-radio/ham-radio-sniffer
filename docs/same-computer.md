@@ -4,9 +4,19 @@ Run the sniffer on the same machine as the vendor programming software by insert
 
 Virtual pairs carry **bytes only**. They do not propagate **RTS**, **DTR**, or **baud rate** to the other side. Set the baud you need on the real `radioPort`. Session status still shows your requested `baudRate`; the sniffer opens POSIX pseudo-terminals with a neutral line rate so `open` succeeds on macOS.
 
-On the **computer** port, RTS/DTR failures are **warnings** (see `warnings` in status and the log). The session still starts. The **radio** port stays strict: if RTS or DTR cannot be set, that side does not open.
+On the **computer** port, RTS/DTR failures are **warnings** (see `warnings` in status and the log). The session still starts. The **radio** port is **strict** by default: if RTS or DTR cannot be set, that side does not open. For an all-virtual loopback (socat on both sides), pass **`--best-effort-modem`** on the CLI or `"bestEffortModem": true` in `POST /api/sniffer/start` so **both** sides treat RTS/DTR failures as warnings; status includes `bestEffortModem: true`.
 
 `--list-ports` may not list socat links or com0com ports. You can always pass the path or `COM#` name directly to the CLI or API.
+
+### macOS: vendor apps and `/dev/cu.*`
+
+Many Mac programs only enumerate **`/dev/cu.*`** call-out devices, not arbitrary paths under `/tmp`. Socat `link=` symlinks often live outside that list, so the vendor app may not offer them in a picker even though the path works from the CLI.
+
+Options:
+
+- Point the app at a **`/dev/cu.*`** path when one exists for your cable or virtual port.
+- Create a symlink under `/dev` only if you accept the security trade-offs of writing there (often requires `sudo`); otherwise pick a path the app already lists.
+- If the app cannot see a PTY at all, use a real USB serial device on `computerPort` or run the sniffer on another machine. There is no way to force every vendor binary to open a socat slave.
 
 ## macOS / Linux (socat)
 
@@ -18,7 +28,7 @@ Terminal 1 — create the pair (stable symlink for the vendor app):
 socat -d -d pty,rawer,echo=0,link=/tmp/sniffer-vendor pty,rawer,echo=0,link=/tmp/sniffer-computer
 ```
 
-Configure the programming application to use **`/tmp/sniffer-vendor`**.
+Configure the programming application to use **`/tmp/sniffer-vendor`** (or a `/dev/cu.*` path if the app requires it).
 
 Terminal 2 — sniffer (`radioPort` is your real USB device):
 
@@ -63,51 +73,92 @@ Point the vendor application at **`COM20`**. Use the programming cable’s COM p
 
 ## Loopback smoke test (no radio)
 
-### Windows — two com0com pairs
+Prove bytes cross the sniffer with **no USB cable**. Keep every terminal below **open** for the whole test; closing a PTY or COM handle can look like “peer closed” in the sniffer log.
 
-When SETRTS/SETDTR succeed on both com0com ends, you can bridge two virtual pairs with no USB cable.
+### macOS / Linux — two socat pairs
+
+**Terminal 1** — pair A (vendor ↔ sniffer computer side):
+
+```bash
+socat -d -d pty,rawer,echo=0,link=/tmp/pair1-app pty,rawer,echo=0,link=/tmp/pair1-sniffer
+```
+
+**Terminal 2** — pair B (sniffer radio side ↔ reader):
+
+```bash
+socat -d -d pty,rawer,echo=0,link=/tmp/pair2-sniffer pty,rawer,echo=0,link=/tmp/pair2-app
+```
+
+**Terminal 3** — sniffer on the **inner** ends (`pair1-sniffer` → `pair2-sniffer`):
+
+```bash
+./ham-radio-sniffer /tmp/pair1-sniffer /tmp/pair2-sniffer 9600 --best-effort-modem
+```
+
+Wait until status shows `computerPortOpen` and `radioPortOpen` both **true**, `bestEffortModem` **true**, and non-empty `warnings` (expected on PTYs).
+
+**Terminal 4** — writer on the **outer** app side (process must stay running; do not use `printf 'PING' > /tmp/pair1-app`, which closes the PTY immediately):
+
+```bash
+socat - /tmp/pair1-app,rawer,echo=0
+```
+
+Type `PING` and press Enter (socat keeps the link open).
+
+**Terminal 5** — reader on the **outer** far side:
+
+```bash
+cat /tmp/pair2-app
+```
+
+**Success:** `PING` (and a newline) appears in terminal 5. The sniffer log shows `COMPUTER->RADIO` traffic and `bytesComputerToRadio` increases. If nothing appears, confirm terminals 1–5 are still running and that you used `--best-effort-modem`.
+
+HTTP start for the same layout:
+
+```json
+POST /api/sniffer/start
+{
+  "computerPort": "/tmp/pair1-sniffer",
+  "radioPort": "/tmp/pair2-sniffer",
+  "baudRate": 9600,
+  "bestEffortModem": true
+}
+```
+
+### Windows — two com0com pairs
 
 ```text
 install PortName=COM20 PortName=COM21
 install PortName=COM22 PortName=COM23
 ```
 
-In two separate terminals, start the sniffer:
+Sniffer on the inner ends (`COM21` → `COM22`). Outer ends: write on `COM20`, read on `COM23`.
+
+**Terminal 1** — sniffer:
 
 ```powershell
 .\ham-radio-sniffer.exe COM21 COM22 9600
 ```
 
-Terminal A — inject bytes toward the “app” end:
+**Terminal 2** — write then read (PowerShell 7; add assembly load for `System.IO.Ports`):
 
 ```powershell
-[System.IO.Ports.SerialPort]::new('COM20', 9600).Open()
-# Or use your usual tool to write hex to COM20
+Add-Type -AssemblyName System.IO.Ports
+
+$writePort = [System.IO.Ports.SerialPort]::new('COM20', 9600, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
+$writePort.ReadTimeout = 500
+$writePort.WriteTimeout = 500
+$writePort.Open()
+$writePort.Write([byte[]](0x50, 0x49, 0x4E, 0x47), 0, 4)
+$writePort.Close()
+
+$readPort = [System.IO.Ports.SerialPort]::new('COM23', 9600, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
+$readPort.ReadTimeout = 3000
+$readPort.Open()
+$buffer = New-Object byte[] 4
+$read = $readPort.Read($buffer, 0, 4)
+$readPort.Close()
+[Text.Encoding]::ASCII.GetString($buffer, 0, $read)
 ```
 
-Terminal B — read what comes out of the far end:
-
-```powershell
-# Read from COM23 with a serial terminal, or loop COM23 back with another socat equivalent on Windows
-```
-
-Confirm packets in the sniffer log (`COMPUTER->RADIO`) and/or via HamBench. If `radioPortOpen` is false, com0com rejected RTS/DTR on that end — use a real USB `radioPort` for clone work instead.
-
-### macOS / Linux — computer virtual + USB radio
-
-The supported hardware-free check is: socat pair on `computerPort` and a **real** `radioPort`, or only verify that `computerPort` opens with `warnings` while idle.
-
-Full **two socat pairs** with no radio is not supported yet on Unix: both ends behave like PTS devices and the **radio** side still requires RTS/DTR. Use Windows com0com for an all-virtual loopback, or wait for a future `bestEffortModem` option on the radio port (planned follow-up).
-
-### macOS / Linux — two socat pairs (partial check)
-
-Still useful to confirm forwarding into the sniffer on the computer side:
-
-```bash
-socat -d -d pty,rawer,echo=0,link=/tmp/pair1-app pty,rawer,echo=0,link=/tmp/pair1-sniffer
-socat -d -d pty,rawer,echo=0,link=/tmp/pair2-sniffer pty,rawer,echo=0,link=/tmp/pair2-app
-./ham-radio-sniffer /tmp/pair1-sniffer /tmp/pair2-sniffer 9600
-printf 'PING' > /tmp/pair1-app
-```
-
-If `radioPortOpen` is false, you will see computer-side traffic counted but not forwarded — that confirms virtual computer open and modem warnings; use a real radio port for an end-to-end clone capture.
+**Success:** output is `PING` and the sniffer shows `COMPUTER->RADIO` packets. If `radioPortOpen` is false without `--best-effort-modem`, com0com rejected RTS/DTR on that end — retry with `--best-effort-modem` or use a real USB `radioPort` for clone work.

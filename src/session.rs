@@ -53,6 +53,7 @@ struct Inner {
   rts: Option<bool>,
   dtr: Option<bool>,
   warnings: Vec<String>,
+  best_effort_modem: Option<bool>,
   bridge: Option<RunningBridge>,
   last_log: Option<Value>,
   last_stats: Option<crate::bridge::BridgeStats>,
@@ -87,6 +88,7 @@ impl Session {
         rts: None,
         dtr: None,
         warnings: Vec::new(),
+        best_effort_modem: None,
         bridge: None,
         last_log: None,
         last_stats: None,
@@ -143,6 +145,7 @@ impl Session {
       request.log_file,
       request.rts,
       request.dtr,
+      request.best_effort_modem,
     );
 
     {
@@ -182,6 +185,7 @@ impl Session {
     inner.rts = Some(config.rts);
     inner.dtr = Some(config.dtr);
     inner.warnings = warnings;
+    inner.best_effort_modem = Some(config.best_effort_modem);
     inner.last_log = None;
     inner.last_stats = None;
     inner.bridge = Some(bridge);
@@ -229,6 +233,7 @@ impl Session {
     };
     let modem = match side {
       Side::Computer => ModemControl::BestEffort,
+      Side::Radio if config.best_effort_modem => ModemControl::BestEffort,
       Side::Radio => ModemControl::Required,
     };
     self.logger.info(&format!(
@@ -247,11 +252,17 @@ impl Session {
             .logger
             .warn(&format!("{} port port={path}: {warning}", side.as_str()));
         }
-        self.logger.info(&format!(
-          "{} port opened port={path} rts={} dtr={}",
-          side.as_str(),
+        let rts_state = crate::ports::format_modem_line(
           config.rts,
-          config.dtr
+          crate::ports::modem_warnings_failed_rts(&opened.warnings),
+        );
+        let dtr_state = crate::ports::format_modem_line(
+          config.dtr,
+          crate::ports::modem_warnings_failed_dtr(&opened.warnings),
+        );
+        self.logger.info(&format!(
+          "{} port opened port={path} rts={rts_state} dtr={dtr_state}",
+          side.as_str()
         ));
         (Some(opened.ends), opened.warnings)
       }
@@ -368,6 +379,9 @@ fn status_json(inner: &Inner) -> Value {
   if inner.rts.is_some() {
     status.insert("warnings".into(), json!(inner.warnings));
   }
+  if let Some(flag) = inner.best_effort_modem {
+    status.insert("bestEffortModem".into(), json!(flag));
+  }
 
   Value::Object(status)
 }
@@ -420,34 +434,32 @@ mod tests {
   impl PortOpener for ModemLineOpener {
     fn open(
       &self,
-      path: &str,
+      _path: &str,
       _baud_rate: u32,
       rts: bool,
       _dtr: bool,
       modem: ModemControl,
     ) -> Result<OpenedPort, String> {
-      if path.contains("computer") && rts {
-        match modem {
+      if rts {
+        let message = "RTS failed: simulated".to_string();
+        return match modem {
+          ModemControl::Required => Err(message),
           ModemControl::BestEffort => Ok(OpenedPort {
             ends: PortEnds {
               reader: Box::new(IdleReader),
               writer: Box::new(Sink),
             },
-            warnings: vec!["RTS failed: simulated".into()],
+            warnings: vec![message],
           }),
-          ModemControl::Required => Err("RTS failed: simulated".into()),
-        }
-      } else if path.contains("radio") && rts {
-        Err("RTS failed: simulated".into())
-      } else {
-        Ok(OpenedPort {
-          ends: PortEnds {
-            reader: Box::new(IdleReader),
-            writer: Box::new(Sink),
-          },
-          warnings: Vec::new(),
-        })
+        };
       }
+      Ok(OpenedPort {
+        ends: PortEnds {
+          reader: Box::new(IdleReader),
+          writer: Box::new(Sink),
+        },
+        warnings: Vec::new(),
+      })
     }
   }
 
@@ -461,6 +473,7 @@ mod tests {
       log_file: Some("modem-warn-test.json".into()),
       rts: Some(true),
       dtr: Some(true),
+      best_effort_modem: None,
     };
 
     let status = session.start(request).unwrap();
@@ -485,6 +498,7 @@ mod tests {
       log_file: Some("modem-radio-test.json".into()),
       rts: Some(true),
       dtr: None,
+      best_effort_modem: None,
     };
 
     let status = session.start(request).unwrap();
@@ -497,6 +511,31 @@ mod tests {
   }
 
   #[test]
+  fn best_effort_modem_opens_both_sides_with_warnings() {
+    let session = Session::new(Arc::new(ModemLineOpener), Logger::quiet());
+    let request = StartRequest {
+      computer_port: "/dev/computer".into(),
+      radio_port: "/dev/radio".into(),
+      baud_rate: Some(9600),
+      log_file: Some("modem-best-effort-test.json".into()),
+      rts: Some(true),
+      dtr: Some(true),
+      best_effort_modem: Some(true),
+    };
+
+    let status = session.start(request).unwrap();
+    assert_eq!(status["running"], true);
+    assert_eq!(status["computerPortOpen"], true);
+    assert_eq!(status["radioPortOpen"], true);
+    assert_eq!(status["bestEffortModem"], true);
+    let warnings = status["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 2);
+
+    session.stop();
+    let _ = std::fs::remove_file("modem-best-effort-test.json");
+  }
+
+  #[test]
   fn starts_once_and_rejects_a_second_start() {
     let session = Session::new(Arc::new(OkOpener), Logger::quiet());
     let request = StartRequest {
@@ -506,6 +545,7 @@ mod tests {
       log_file: Some("session-test.json".into()),
       rts: None,
       dtr: None,
+      best_effort_modem: None,
     };
 
     let status = session.start(request.clone()).unwrap();
