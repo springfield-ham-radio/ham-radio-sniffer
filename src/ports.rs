@@ -166,9 +166,6 @@ impl PortWriter for SerialWriter {
 
 #[cfg(test)]
 mod tests {
-  use super::*;
-  use crate::bridge::{ModemControl, PortOpener};
-
   #[test]
   fn formats_usb_ids_as_four_hex_digits() {
     assert_eq!(format!("{:04x}", 0x0403u16), "0403");
@@ -176,36 +173,40 @@ mod tests {
   }
 
   #[cfg(unix)]
-  #[test]
-  fn apply_modem_required_fails_on_pty() {
-    let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
-    let error = apply_modem_lines(&mut slave, true, true, ModemControl::Required).unwrap_err();
-    assert!(error.starts_with("RTS failed:"));
-  }
+  mod unix {
+    use super::super::{apply_modem_lines, SerialOpener};
+    use crate::bridge::{ModemControl, PortOpener};
+    use serialport::SerialPort;
 
-  #[cfg(unix)]
-  #[test]
-  fn apply_modem_best_effort_collects_both_lines_on_pty() {
-    let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
-    let warnings = apply_modem_lines(&mut slave, true, true, ModemControl::BestEffort).unwrap();
-    assert_eq!(warnings.len(), 2);
-    assert!(warnings[0].starts_with("RTS failed:"));
-    assert!(warnings[1].starts_with("DTR failed:"));
-  }
+    #[test]
+    fn apply_modem_required_fails_on_pty() {
+      let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
+      let error = apply_modem_lines(&mut slave, true, true, ModemControl::Required).unwrap_err();
+      assert!(error.starts_with("RTS failed:"));
+    }
 
-  #[cfg(unix)]
-  #[test]
-  fn opens_pty_with_modem_warnings() {
-    let (master, slave) = serialport::TTYPort::pair().expect("pty pair");
-    let path = slave.name().expect("slave path");
-    drop(slave);
+    #[test]
+    fn apply_modem_best_effort_collects_both_lines_on_pty() {
+      let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
+      let warnings = apply_modem_lines(&mut slave, true, true, ModemControl::BestEffort).unwrap();
+      assert_eq!(warnings.len(), 2);
+      assert!(warnings[0].starts_with("RTS failed:"));
+      assert!(warnings[1].starts_with("DTR failed:"));
+    }
 
-    let opener = SerialOpener;
-    let opened = opener
-      .open(&path, 9600, true, true, ModemControl::BestEffort)
-      .expect("open pty");
-    assert!(!opened.warnings.is_empty());
-    drop(opened);
-    drop(master);
+    #[test]
+    fn opens_pty_with_modem_warnings() {
+      let (master, slave) = serialport::TTYPort::pair().expect("pty pair");
+      let path = slave.name().expect("slave path");
+      drop(slave);
+
+      let opener = SerialOpener;
+      let opened = opener
+        .open(&path, 9600, true, true, ModemControl::BestEffort)
+        .expect("open pty");
+      assert!(!opened.warnings.is_empty());
+      drop(opened);
+      drop(master);
+    }
   }
 }
