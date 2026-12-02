@@ -257,21 +257,20 @@ mod tests {
     assert_eq!(format!("{:04x}", 0x6001u16), "6001");
   }
 
-  #[test]
-  fn should_set_modem_line_only_skips_false_on_posix_pty_paths() {
-    use crate::ports::should_set_modem_line;
-    assert!(should_set_modem_line("/dev/ttyUSB0", false));
-    assert!(should_set_modem_line("/dev/ttyUSB0", true));
-    assert!(!should_set_modem_line("/dev/pts/7", false));
-    assert!(should_set_modem_line("/dev/pts/7", true));
-  }
-
   #[cfg(unix)]
   mod unix {
     use super::super::{apply_modem_lines, SerialOpener};
     use crate::bridge::{ModemControl, PortOpener};
     use crate::ports::should_set_modem_line;
     use serialport::SerialPort;
+
+    #[test]
+    fn should_set_modem_line_only_skips_false_on_posix_pty_paths() {
+      assert!(should_set_modem_line("/dev/ttyUSB0", false));
+      assert!(should_set_modem_line("/dev/ttyUSB0", true));
+      assert!(!should_set_modem_line("/dev/pts/7", false));
+      assert!(should_set_modem_line("/dev/pts/7", true));
+    }
     use std::io::{ErrorKind, Read};
     use std::os::unix::io::AsRawFd;
     use std::time::{Duration, Instant};
