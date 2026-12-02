@@ -89,6 +89,9 @@ pub enum ModemControl {
 pub struct OpenedPort {
   pub ends: PortEnds,
   pub warnings: Vec<String>,
+  /// `applied` / `warned` / `off` from SerialOpener; `None` for test openers.
+  pub rts_modem_log: Option<&'static str>,
+  pub dtr_modem_log: Option<&'static str>,
 }
 
 pub trait PortOpener: Send + Sync {

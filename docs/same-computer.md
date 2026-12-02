@@ -97,7 +97,7 @@ socat -d -d pty,rawer,echo=0,link=/tmp/pair2-sniffer pty,rawer,echo=0,link=/tmp/
 
 Wait until status shows `computerPortOpen` and `radioPortOpen` both **true**, `bestEffortModem` **true**, and non-empty `warnings` (expected on PTYs).
 
-**Terminal 4** — writer on the **outer** app side (process must stay running; do not use `printf 'PING' > /tmp/pair1-app`, which closes the PTY immediately):
+**Forward (COMPUTER→RADIO)** — writer on the **outer** app side (process must stay running; do not use `printf 'PING' > /tmp/pair1-app`, which closes the PTY immediately):
 
 ```bash
 socat - /tmp/pair1-app,rawer,echo=0
@@ -105,13 +105,31 @@ socat - /tmp/pair1-app,rawer,echo=0
 
 Type `PING` and press Enter (socat keeps the link open).
 
-**Terminal 5** — reader on the **outer** far side:
+In another terminal, read the far outer end:
 
 ```bash
 cat /tmp/pair2-app
 ```
 
-**Success:** `PING` (and a newline) appears in terminal 5. The sniffer log shows `COMPUTER->RADIO` traffic and `bytesComputerToRadio` increases. If nothing appears, confirm terminals 1–5 are still running and that you used `--best-effort-modem`.
+**Success (forward):** `PING` (and a newline) appears on `pair2-app`. The sniffer log shows `COMPUTER->RADIO` and `bytesComputerToRadio` increases.
+
+**Reverse (RADIO→COMPUTER)** — stop the forward `cat` if it is still running, then read the computer outer end:
+
+```bash
+cat /tmp/pair1-app
+```
+
+On the radio outer side, write (held-open `socat`, same as forward):
+
+```bash
+socat - /tmp/pair2-app,rawer,echo=0
+```
+
+Type `PONG` and press Enter.
+
+**Success (reverse):** `PONG` appears on `pair1-app`. The sniffer log shows `RADIO->COMPUTER` and `bytesRadioToComputer` increases.
+
+If nothing appears, confirm terminals stay running and that you used `--best-effort-modem`.
 
 HTTP start for the same layout:
 
@@ -132,33 +150,44 @@ install PortName=COM20 PortName=COM21
 install PortName=COM22 PortName=COM23
 ```
 
-Sniffer on the inner ends (`COM21` → `COM22`). Outer ends: write on `COM20`, read on `COM23`.
+Sniffer on the inner ends (`COM21` → `COM22`). Outer ends: `COM20` (app) and `COM23` (far side).
 
 **Terminal 1** — sniffer:
 
 ```powershell
-.\ham-radio-sniffer.exe COM21 COM22 9600
+.\ham-radio-sniffer.exe COM21 COM22 9600 --best-effort-modem
 ```
 
-**Terminal 2** — write then read (PowerShell 7; add assembly load for `System.IO.Ports`):
+**Terminal 2** — forward and reverse (PowerShell 7; `Add-Type` loads `System.IO.Ports`):
 
 ```powershell
 Add-Type -AssemblyName System.IO.Ports
 
-$writePort = [System.IO.Ports.SerialPort]::new('COM20', 9600, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
-$writePort.ReadTimeout = 500
-$writePort.WriteTimeout = 500
-$writePort.Open()
-$writePort.Write([byte[]](0x50, 0x49, 0x4E, 0x47), 0, 4)
-$writePort.Close()
+function New-SnifferPort([string]$name) {
+  $p = [System.IO.Ports.SerialPort]::new($name, 9600, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
+  $p.ReadTimeout = 3000
+  $p.WriteTimeout = 3000
+  return $p
+}
 
-$readPort = [System.IO.Ports.SerialPort]::new('COM23', 9600, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
-$readPort.ReadTimeout = 3000
-$readPort.Open()
-$buffer = New-Object byte[] 4
-$read = $readPort.Read($buffer, 0, 4)
-$readPort.Close()
-[Text.Encoding]::ASCII.GetString($buffer, 0, $read)
+# Forward: COM20 -> COM23 via sniffer
+$app = New-SnifferPort 'COM20'
+$far = New-SnifferPort 'COM23'
+$app.Open()
+$far.Open()
+$app.Write([byte[]](0x50, 0x49, 0x4E, 0x47), 0, 4)
+$buffer = New-Object byte[] 16
+$read = $far.Read($buffer, 0, 16)
+"forward: $([Text.Encoding]::ASCII.GetString($buffer, 0, $read))"
+
+# Reverse: COM23 -> COM20 via sniffer
+$far.Write([byte[]](0x50, 0x4F, 0x4E, 0x47), 0, 4)
+$buffer2 = New-Object byte[] 16
+$read2 = $app.Read($buffer2, 0, 16)
+"reverse: $([Text.Encoding]::ASCII.GetString($buffer2, 0, $read2))"
+
+$app.Close()
+$far.Close()
 ```
 
-**Success:** output is `PING` and the sniffer shows `COMPUTER->RADIO` packets. If `radioPortOpen` is false without `--best-effort-modem`, com0com rejected RTS/DTR on that end — retry with `--best-effort-modem` or use a real USB `radioPort` for clone work.
+**Success:** `forward: PING` and `reverse: PONG`; the sniffer log shows both `COMPUTER->RADIO` and `RADIO->COMPUTER` packets. If `radioPortOpen` is false, add `--best-effort-modem` as above or use a real USB `radioPort` for clone work.

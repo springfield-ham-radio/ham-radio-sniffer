@@ -236,6 +236,8 @@ mod tests {
           writer: Box::new(Sink),
         },
         warnings: Vec::new(),
+        rts_modem_log: None,
+        dtr_modem_log: None,
       })
     }
   }

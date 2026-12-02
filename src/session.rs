@@ -252,14 +252,18 @@ impl Session {
             .logger
             .warn(&format!("{} port port={path}: {warning}", side.as_str()));
         }
-        let rts_state = crate::ports::format_modem_line(
-          config.rts,
-          crate::ports::modem_warnings_failed_rts(&opened.warnings),
-        );
-        let dtr_state = crate::ports::format_modem_line(
-          config.dtr,
-          crate::ports::modem_warnings_failed_dtr(&opened.warnings),
-        );
+        let rts_state = opened.rts_modem_log.unwrap_or_else(|| {
+          crate::ports::format_modem_line(
+            config.rts,
+            crate::ports::modem_warnings_failed_rts(&opened.warnings),
+          )
+        });
+        let dtr_state = opened.dtr_modem_log.unwrap_or_else(|| {
+          crate::ports::format_modem_line(
+            config.dtr,
+            crate::ports::modem_warnings_failed_dtr(&opened.warnings),
+          )
+        });
         self.logger.info(&format!(
           "{} port opened port={path} rts={rts_state} dtr={dtr_state}",
           side.as_str()
@@ -425,6 +429,8 @@ mod tests {
           writer: Box::new(Sink),
         },
         warnings: Vec::new(),
+        rts_modem_log: None,
+        dtr_modem_log: None,
       })
     }
   }
@@ -450,6 +456,8 @@ mod tests {
               writer: Box::new(Sink),
             },
             warnings: vec![message],
+            rts_modem_log: None,
+            dtr_modem_log: None,
           }),
         };
       }
@@ -459,6 +467,8 @@ mod tests {
           writer: Box::new(Sink),
         },
         warnings: Vec::new(),
+        rts_modem_log: None,
+        dtr_modem_log: None,
       })
     }
   }

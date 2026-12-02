@@ -83,35 +83,87 @@ pub(crate) fn is_posix_pty_path(path: &str) -> bool {
   }
 }
 
+#[derive(Debug)]
+pub(crate) struct ModemApplyResult {
+  pub warnings: Vec<String>,
+  pub rts_modem_log: &'static str,
+  pub dtr_modem_log: &'static str,
+}
+
+/// Whether to call the kernel ioctl for this line. POSIX PTYs skip false clears.
+pub(crate) fn should_set_modem_line(path: &str, requested: bool) -> bool {
+  requested || !is_posix_pty_path(path)
+}
+
+fn apply_one_modem_line(
+  line_name: &str,
+  requested: bool,
+  apply: impl FnOnce(bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>>,
+  modem: ModemControl,
+) -> Result<(&'static str, Vec<String>), String> {
+  if !requested {
+    match apply(false) {
+      Ok(()) => return Ok(("off", Vec::new())),
+      Err(error) => {
+        let message = format!("{line_name} failed: {error}");
+        return match modem {
+          ModemControl::Required => Err(message),
+          ModemControl::BestEffort => Ok(("warned", vec![message])),
+        };
+      }
+    }
+  }
+
+  match apply(true) {
+    Ok(()) => Ok(("applied", Vec::new())),
+    Err(error) => {
+      let message = format!("{line_name} failed: {error}");
+      match modem {
+        ModemControl::Required => Err(message),
+        ModemControl::BestEffort => Ok(("warned", vec![message])),
+      }
+    }
+  }
+}
+
 pub(crate) fn apply_modem_lines(
+  path: &str,
   port: &mut dyn SerialPort,
   rts: bool,
   dtr: bool,
   modem: ModemControl,
-) -> Result<Vec<String>, String> {
+) -> Result<ModemApplyResult, String> {
   let mut warnings = Vec::new();
 
-  if rts {
-    if let Err(error) = port.write_request_to_send(true) {
-      let message = format!("RTS failed: {error}");
-      match modem {
-        ModemControl::Required => return Err(message),
-        ModemControl::BestEffort => warnings.push(message),
-      }
-    }
-  }
+  let (rts_log, rts_warnings) = if should_set_modem_line(path, rts) {
+    apply_one_modem_line(
+      "RTS",
+      rts,
+      |value| port.write_request_to_send(value).map_err(|e| e.into()),
+      modem,
+    )?
+  } else {
+    ("off", Vec::new())
+  };
+  warnings.extend(rts_warnings);
 
-  if dtr {
-    if let Err(error) = port.write_data_terminal_ready(true) {
-      let message = format!("DTR failed: {error}");
-      match modem {
-        ModemControl::Required => return Err(message),
-        ModemControl::BestEffort => warnings.push(message),
-      }
-    }
-  }
+  let (dtr_log, dtr_warnings) = if should_set_modem_line(path, dtr) {
+    apply_one_modem_line(
+      "DTR",
+      dtr,
+      |value| port.write_data_terminal_ready(value).map_err(|e| e.into()),
+      modem,
+    )?
+  } else {
+    ("off", Vec::new())
+  };
+  warnings.extend(dtr_warnings);
 
-  Ok(warnings)
+  Ok(ModemApplyResult {
+    warnings,
+    rts_modem_log: rts_log,
+    dtr_modem_log: dtr_log,
+  })
 }
 
 pub fn format_modem_line(requested: bool, failed: bool) -> &'static str {
@@ -157,7 +209,7 @@ impl crate::bridge::PortOpener for SerialOpener {
       .open()
       .map_err(|error| error.to_string())?;
 
-    let warnings = apply_modem_lines(port.as_mut(), rts, dtr, modem)?;
+    let applied = apply_modem_lines(path, port.as_mut(), rts, dtr, modem)?;
 
     let mut writer = port.try_clone().map_err(|error| error.to_string())?;
     writer
@@ -169,7 +221,9 @@ impl crate::bridge::PortOpener for SerialOpener {
         reader: Box::new(SerialReader { port }),
         writer: Box::new(SerialWriter { port: writer }),
       },
-      warnings,
+      warnings: applied.warnings,
+      rts_modem_log: Some(applied.rts_modem_log),
+      dtr_modem_log: Some(applied.dtr_modem_log),
     })
   }
 }
@@ -203,30 +257,115 @@ mod tests {
     assert_eq!(format!("{:04x}", 0x6001u16), "6001");
   }
 
+  #[test]
+  fn should_set_modem_line_only_skips_false_on_posix_pty_paths() {
+    use crate::ports::should_set_modem_line;
+    assert!(should_set_modem_line("/dev/ttyUSB0", false));
+    assert!(should_set_modem_line("/dev/ttyUSB0", true));
+    assert!(!should_set_modem_line("/dev/pts/7", false));
+    assert!(should_set_modem_line("/dev/pts/7", true));
+  }
+
   #[cfg(unix)]
   mod unix {
     use super::super::{apply_modem_lines, SerialOpener};
+    use crate::ports::should_set_modem_line;
     use crate::bridge::{ModemControl, PortOpener};
     use serialport::SerialPort;
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::io::AsRawFd;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn apply_modem_required_fails_on_pty() {
       let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
-      let error = apply_modem_lines(&mut slave, true, true, ModemControl::Required).unwrap_err();
+      let path = slave.name().expect("pty path");
+      let error =
+        apply_modem_lines(&path, &mut slave, true, true, ModemControl::Required).unwrap_err();
       assert!(error.starts_with("RTS failed:"));
     }
 
     #[test]
     fn apply_modem_best_effort_collects_both_lines_on_pty() {
       let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
-      let warnings = apply_modem_lines(&mut slave, true, true, ModemControl::BestEffort).unwrap();
-      assert_eq!(warnings.len(), 2);
-      assert!(warnings[0].starts_with("RTS failed:"));
-      assert!(warnings[1].starts_with("DTR failed:"));
+      let path = slave.name().expect("pty path");
+      let applied =
+        apply_modem_lines(&path, &mut slave, true, true, ModemControl::BestEffort).unwrap();
+      assert_eq!(applied.warnings.len(), 2);
+      assert!(applied.warnings[0].starts_with("RTS failed:"));
+      assert!(applied.warnings[1].starts_with("DTR failed:"));
     }
 
-    use std::io::Read;
-    use std::time::Duration;
+    #[test]
+    fn posix_pty_skips_false_modem_ioctls() {
+      let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
+      let path = slave.name().expect("pty path");
+      assert!(!should_set_modem_line(&path, false));
+      let applied =
+        apply_modem_lines(&path, &mut slave, false, false, ModemControl::Required).unwrap();
+      assert!(applied.warnings.is_empty());
+      assert_eq!(applied.rts_modem_log, "off");
+      assert_eq!(applied.dtr_modem_log, "off");
+    }
+
+    #[test]
+    fn non_posix_path_name_attempts_false_rts_ioctl() {
+      let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
+      assert!(should_set_modem_line("/dev/ttyUSB0", false));
+      match apply_modem_lines(
+        "/dev/ttyUSB0",
+        &mut slave,
+        false,
+        false,
+        ModemControl::Required,
+      ) {
+        Ok(applied) => {
+          assert_eq!(applied.rts_modem_log, "off");
+          assert_eq!(applied.dtr_modem_log, "off");
+        }
+        Err(error) => {
+          assert!(
+            error.starts_with("RTS failed:") || error.starts_with("DTR failed:"),
+            "expected modem ioctl attempt, got {error}"
+          );
+        }
+      }
+    }
+
+    fn set_nonblocking(fd: i32) {
+      unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        assert!(flags >= 0, "fcntl F_GETFL failed");
+        let status = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        assert_eq!(status, 0, "fcntl F_SETFL O_NONBLOCK failed");
+      }
+    }
+
+    fn read_with_deadline(
+      master: &mut dyn Read,
+      fd: i32,
+      buf: &mut [u8],
+      deadline: Instant,
+    ) -> usize {
+      set_nonblocking(fd);
+      loop {
+        if Instant::now() >= deadline {
+          panic!("timeout waiting for byte on pty master");
+        }
+        match master.read(buf) {
+          Ok(0) => {
+            std::thread::sleep(Duration::from_millis(5));
+          }
+          Ok(count) => return count,
+          Err(error)
+            if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::TimedOut =>
+          {
+            std::thread::sleep(Duration::from_millis(5));
+          }
+          Err(error) => panic!("read master failed: {error}"),
+        }
+      }
+    }
 
     #[test]
     fn opens_pty_with_modem_warnings() {
@@ -255,9 +394,10 @@ mod tests {
         .expect("open pty");
 
       opened.ends.writer.write_all(b"Z").expect("write slave");
-      master.set_timeout(Duration::from_secs(2)).expect("timeout");
+      let fd = master.as_raw_fd();
+      let deadline = Instant::now() + Duration::from_secs(2);
       let mut buf = [0_u8; 1];
-      let nbytes = master.read(&mut buf).expect("read master");
+      let nbytes = read_with_deadline(&mut master, fd, &mut buf, deadline);
       assert_eq!(nbytes, 1);
       assert_eq!(buf[0], b'Z');
     }
