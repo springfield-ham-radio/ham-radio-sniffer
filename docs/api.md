@@ -13,7 +13,7 @@ Default URL: `http://127.0.0.1:3010`
 Liveness check. `version` is the crate version that binary was built from.
 
 ```json
-{ "ok": true, "service": "ham-radio-sniffer", "version": "0.1.0" }
+{ "ok": true, "service": "ham-radio-sniffer", "version": "0.1.1" }
 ```
 
 ### `GET /api/ports`
