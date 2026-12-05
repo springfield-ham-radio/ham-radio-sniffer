@@ -944,17 +944,26 @@ mod tests {
     tx: Sender<Vec<u8>>,
     baud_log: Option<Arc<Mutex<Vec<u32>>>>,
     write_delay: Option<Duration>,
+    write_started: Option<Sender<()>>,
+    write_finished: Option<Sender<()>>,
   }
 
   impl PortWriter for ChanWriter {
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+      if let Some(started) = &self.write_started {
+        let _ = started.send(());
+      }
       if let Some(delay) = self.write_delay {
         thread::sleep(delay);
       }
       self
         .tx
         .send(buf.to_vec())
-        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
+      if let Some(finished) = &self.write_finished {
+        let _ = finished.send(());
+      }
+      Ok(())
     }
 
     fn set_baud_rate(&mut self, baud: u32) -> Result<BaudApplied, String> {
@@ -994,6 +1003,8 @@ mod tests {
           tx: write_tx,
           baud_log,
           write_delay: None,
+          write_started: None,
+          write_finished: None,
         }),
       }),
     }
@@ -1394,7 +1405,7 @@ mod tests {
         None,
       );
       assert!(
-        elapsed >= BLOCKING_IDLE - Duration::from_millis(120),
+        elapsed >= Duration::from_millis(700),
         "expected shared-handle blocking stall, elapsed {elapsed:?}"
       );
       bridge.stop();
@@ -1452,6 +1463,8 @@ mod tests {
             tx: write_tx,
             baud_log: None,
             write_delay: None,
+            write_started: None,
+            write_finished: None,
           },
           fail,
         }),
@@ -1646,8 +1659,13 @@ mod tests {
 
   #[test]
   fn set_baud_waits_for_in_progress_write() {
+    use std::sync::mpsc::sync_channel;
+
     let (_read_tx, read_rx) = mpsc::channel();
     let (write_tx, write_rx) = mpsc::channel();
+    let (write_started_tx, write_started_rx) = mpsc::channel();
+    let (write_finished_tx, write_finished_rx) = mpsc::channel();
+    let (baud_done_tx, baud_done_rx) = sync_channel(0);
     let baud_log = Arc::new(Mutex::new(Vec::new()));
     let radio = PortEnds {
       reader: Box::new(ChanReader {
@@ -1658,6 +1676,8 @@ mod tests {
         tx: write_tx,
         baud_log: Some(Arc::clone(&baud_log)),
         write_delay: Some(Duration::from_millis(400)),
+        write_started: Some(write_started_tx),
+        write_finished: Some(write_finished_tx),
       }),
     };
     let mut computer = ends();
@@ -1671,16 +1691,28 @@ mod tests {
     );
     let control = bridge.control(on_event);
     computer.read_tx.send(vec![0x10]).unwrap();
-    thread::sleep(Duration::from_millis(20));
-    let baud_wait_started = Instant::now();
-    let handle = thread::spawn(move || control.set_baud(BaudTarget::Radio, 57_600).unwrap());
-    let _written = write_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-    let changes = handle.join().unwrap();
+    write_started_rx
+      .recv_timeout(Duration::from_secs(1))
+      .expect("write started");
+    let handle = thread::spawn(move || {
+      let changes = control.set_baud(BaudTarget::Radio, 57_600).unwrap();
+      let _ = baud_done_tx.send(());
+      changes
+    });
     assert!(
-      baud_wait_started.elapsed() >= Duration::from_millis(300),
-      "set_baud should wait for the in-progress write, elapsed {:?}",
-      baud_wait_started.elapsed()
+      baud_done_rx
+        .recv_timeout(Duration::from_millis(50))
+        .is_err(),
+      "set_baud should block until the in-progress write finishes"
     );
+    let _written = write_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    write_finished_rx
+      .recv_timeout(Duration::from_secs(1))
+      .expect("write_all finished");
+    baud_done_rx
+      .recv_timeout(Duration::from_secs(1))
+      .expect("set_baud finished");
+    let changes = handle.join().unwrap();
     assert_eq!(changes[0].baud_rate, 57_600);
     assert_eq!(baud_log.lock().expect("baud log")[0], 57_600);
     bridge.stop();
@@ -1723,6 +1755,8 @@ mod tests {
           tx: write_tx,
           baud_log: None,
           write_delay: None,
+          write_started: None,
+          write_finished: None,
         },
         dropped: Arc::clone(&dropped),
       }),
