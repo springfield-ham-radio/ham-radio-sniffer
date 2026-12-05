@@ -718,6 +718,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "PTY baud read-back needs Linux termios")]
     fn tty_pair_baud_rate_read_back_after_set() {
       let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
       slave
