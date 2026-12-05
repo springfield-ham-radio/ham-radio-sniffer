@@ -1,6 +1,6 @@
 [package]
 name = "ham-radio-sniffer"
-version = "0.1.1"
+version = "0.2.0"
 description = "Headless serial bridge for ham radio clone protocols"
 authors = ["Bryan Hunt"]
 license = "MIT"

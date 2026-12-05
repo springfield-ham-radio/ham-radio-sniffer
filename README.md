@@ -4,7 +4,7 @@ Headless serial bridge for clone-protocol traffic. Sit it between the computer a
 
 The process is one Rust binary. It opens serial ports with the [`serialport`](https://crates.io/crates/serialport) crate (4.10.1). Control it from HamBench (**Radio → Sniffer**) or any HTTP client. The CLI remains available for terminal use.
 
-Docs: [Sniffer user guide](https://springfield-ham-radio.github.io/ham-radio-docs/guide/sniffer.html) · [HTTP API](docs/api.md) · [Same-computer setup](docs/same-computer.md)
+Docs: [Sniffer user guide](https://springfield-ham-radio.github.io/ham-radio-docs/guide/sniffer.html) · [HTTP API](docs/api.md) · [Same-computer setup](docs/same-computer.md) · [Releasing](docs/releasing.md)
 
 ## Requirements
 
