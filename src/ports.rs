@@ -908,7 +908,7 @@ mod tests {
         .open()
         .expect("injector com");
       let started = Instant::now();
-      injector.write_all(&[b'Z']).expect("inject byte");
+      injector.write_all(b"Z").expect("inject byte");
       injector.flush().expect("flush injector");
 
       let mut receiver = serialport::new(&radio_path, 9600)
