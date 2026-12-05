@@ -20,6 +20,18 @@ pub struct SerialLog {
   pending_bytes: Vec<u8>,
   pending_elapsed_ms: u128,
   pending_description: Option<String>,
+  marker_events: Vec<BaudMarker>,
+}
+
+#[derive(Debug, Clone)]
+struct BaudMarker {
+  timestamp: String,
+  elapsed_ms: u128,
+  port: String,
+  path: String,
+  previous_baud_rate: u32,
+  baud_rate: u32,
+  applied: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +70,7 @@ impl SerialLog {
       pending_bytes: Vec::new(),
       pending_elapsed_ms: 0,
       pending_description: None,
+      marker_events: Vec::new(),
     }
   }
 
@@ -88,6 +101,29 @@ impl SerialLog {
     self.pending_bytes.extend_from_slice(bytes);
   }
 
+  /// Records a baud change in the capture `events` array (not SEND/RECV).
+  pub fn push_baud_event(
+    &mut self,
+    port: &str,
+    path: &str,
+    previous_baud_rate: u32,
+    baud_rate: u32,
+    applied: bool,
+    at: SystemTime,
+  ) {
+    self.flush_pending();
+    let elapsed_ms = elapsed_ms(self.start, at);
+    self.marker_events.push(BaudMarker {
+      timestamp: format_elapsed(elapsed_ms),
+      elapsed_ms,
+      port: port.to_string(),
+      path: path.to_string(),
+      previous_baud_rate,
+      baud_rate,
+      applied,
+    });
+  }
+
   /// JSON object, or `None` when nothing has been logged.
   pub fn snapshot(&self) -> Option<Value> {
     let mut entries = self.entries.clone();
@@ -104,7 +140,7 @@ impl SerialLog {
       }
     }
 
-    if entries.is_empty() {
+    if entries.is_empty() && self.marker_events.is_empty() {
       return None;
     }
 
@@ -147,10 +183,20 @@ impl SerialLog {
       metadata["endTime"] = json!(end);
     }
 
-    json!({
+    let mut root = json!({
       "metadata": metadata,
       "entries": entries.iter().map(LogEntry::to_json).collect::<Vec<_>>(),
-    })
+    });
+
+    if !self.marker_events.is_empty() {
+      root["events"] = json!(self
+        .marker_events
+        .iter()
+        .map(BaudMarker::to_json)
+        .collect::<Vec<_>>());
+    }
+
+    root
   }
 
   fn write_file(&self) {
@@ -161,6 +207,21 @@ impl SerialLog {
     ) {
       eprintln!("ERROR Failed to write log file {}: {error}", self.path);
     }
+  }
+}
+
+impl BaudMarker {
+  fn to_json(&self) -> Value {
+    json!({
+      "type": "baud",
+      "timestamp": self.timestamp,
+      "elapsedMs": self.elapsed_ms,
+      "port": self.port,
+      "path": self.path,
+      "previousBaudRate": self.previous_baud_rate,
+      "baudRate": self.baud_rate,
+      "applied": self.applied,
+    })
   }
 }
 
@@ -238,8 +299,38 @@ mod tests {
   }
 
   #[test]
+  fn snapshot_omits_events_key_without_markers() {
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut log = SerialLog::create("capture.json".into(), start);
+    log.push(true, &[0x50], "Computer to Radio", start);
+    let snapshot = log.snapshot().unwrap();
+    assert!(snapshot.get("events").is_none());
+  }
+
+  #[test]
   fn empty_log_has_no_snapshot() {
     let log = SerialLog::create("capture.json".into(), SystemTime::UNIX_EPOCH);
     assert!(log.snapshot().is_none());
+  }
+
+  #[test]
+  fn baud_marker_splits_same_direction_and_serializes_events() {
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut log = SerialLog::create("capture.json".into(), start);
+    log.push(true, &[0x50], "Computer to Radio", start);
+    log.push_baud_event("radio", "/dev/ttyUSB0", 9600, 57600, true, start);
+    log.push(true, &[0xbb], "Computer to Radio", start);
+
+    let snapshot = log.snapshot().unwrap();
+    let entries = snapshot["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["data"], serde_json::json!([0x50]));
+    assert_eq!(entries[1]["data"], serde_json::json!([0xbb]));
+
+    let events = snapshot["events"].as_array().expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "baud");
+    assert_eq!(events[0]["baudRate"], 57600);
+    assert_eq!(snapshot["metadata"]["totalEntries"], 2);
   }
 }

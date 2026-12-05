@@ -43,6 +43,7 @@ Current session status. `running` is `false` until `POST /api/sniffer/start` suc
 - `rts` / `dtr` (requested levels after open; both default to true)
 - `warnings` (modem-line messages from ports that opened with RTS/DTR failures; empty when both sides applied RTS/DTR)
 - `bestEffortModem` (when true, both ports use best-effort RTS/DTR; present after start when the flag was set)
+- `radioBaudRate` / `computerBaudRate` (live UART rates after start; `baudRate` remains the value from `POST /api/sniffer/start`)
 
 Zero bytes with both ports open means the process never received data on those devices.
 
@@ -82,6 +83,35 @@ Bytes are counted as soon as the UART delivers them and forwarded to the other p
 
 Stops the running bridge and closes both serial ports. Safe to call when nothing is running. Packets and the serial log remain readable afterward.
 
+### `POST /api/sniffer/baud`
+
+Changes baud on an open port without restarting the bridge. Returns the updated status object on success.
+
+```json
+{ "port": "radio", "baudRate": 57600 }
+```
+
+`port` is required: `radio`, `computer`, or `both` (radio first, then computer). `baudRate` must be a positive integer. If the rate is already set, the call is a no-op (no ioctl, no capture marker).
+
+Errors: `409` when the sniffer is not running or the target side is not open; `400` for an invalid body; `500` when the radio port baud change fails (nothing recorded). Computer-side failures are added to `warnings` and the response is still `200`.
+
+On POSIX PTY paths (socat/VSPD-style loopback), the UART ioctl is skipped: the marker and SSE event still appear with `applied: false`, and `radioBaudRate` / `computerBaudRate` reflect the requested rate for UI bookkeeping.
+
+Each successful change is logged and appended to the capture file under `events` (not `SEND`/`RECV`). Example marker:
+
+```json
+{
+  "type": "baud",
+  "timestamp": "012.345",
+  "elapsedMs": 12345,
+  "port": "radio",
+  "path": "COM6",
+  "previousBaudRate": 9600,
+  "baudRate": 57600,
+  "applied": true
+}
+```
+
 ### `GET /api/sniffer/log`
 
 Returns status, coalesced packets captured in this session, and the serial log.
@@ -97,6 +127,7 @@ Server-sent events stream. Each `message` is JSON:
 - `{ "type": "status", "status": { ... } }`
 - `{ "type": "packet", "packet": { "id", "timestamp", "elapsedMs", "direction", "data" } }`
 - `{ "type": "error", "message": "...", "source": "computer" | "radio" }`
+- `{ "type": "baud", "change": { "port", "path", "previousBaudRate", "baudRate", "applied", "warnings", "elapsedMs", "timestamp" } }`
 
 `data` is an array of byte values `0-255`. Direction is `COMPUTER->RADIO` or `RADIO->COMPUTER`. A new subscriber receives the current status first.
 

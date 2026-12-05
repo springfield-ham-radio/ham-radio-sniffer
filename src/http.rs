@@ -14,7 +14,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::bind::{host_from_env, listen_addr, port_from_env};
 use crate::logging::Logger;
-use crate::parse::{parse_start_request, StartRequestError};
+use crate::parse::{parse_baud_request, parse_start_request, StartRequestError};
 use crate::ports::{list_ports, SerialOpener};
 use crate::session::{Session, SessionError};
 use crate::{health_body, SERVICE_NAME};
@@ -54,6 +54,7 @@ pub fn router(session: Arc<Session>) -> Router {
     .route("/api/sniffer", get(sniffer_status))
     .route("/api/sniffer/start", post(start))
     .route("/api/sniffer/stop", post(stop))
+    .route("/api/sniffer/baud", post(set_baud))
     .route("/api/sniffer/log", get(log))
     .route("/api/sniffer/events", get(events))
     .layer(cors)
@@ -108,6 +109,33 @@ async fn stop(State(state): State<AppState>) -> Json<Value> {
   Json(state.session.stop())
 }
 
+async fn set_baud(
+  State(state): State<AppState>,
+  body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+  let Json(body) = match body {
+    Ok(body) => body,
+    Err(_) => {
+      return error_response(
+        StatusCode::BAD_REQUEST,
+        "Request body must be a JSON object",
+      )
+    }
+  };
+
+  let request = match parse_baud_request(&body) {
+    Ok(request) => request,
+    Err(StartRequestError { message }) => return error_response(StatusCode::BAD_REQUEST, &message),
+  };
+
+  let session = Arc::clone(&state.session);
+  match tokio::task::spawn_blocking(move || session.set_baud(request)).await {
+    Ok(Ok(status)) => Json(status).into_response(),
+    Ok(Err(error)) => session_error(error),
+    Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "Baud change task failed"),
+  }
+}
+
 async fn log(State(state): State<AppState>) -> Json<Value> {
   Json(state.session.log_response())
 }
@@ -143,6 +171,7 @@ async fn events(
 fn session_error(error: SessionError) -> Response {
   let status = match error.status_code() {
     409 => StatusCode::CONFLICT,
+    500 => StatusCode::INTERNAL_SERVER_ERROR,
     _ => StatusCode::BAD_REQUEST,
   };
   error_response(status, error.message())
@@ -200,6 +229,7 @@ mod tests {
   use crate::bridge::{ModemControl, OpenedPort, PortEnds, PortOpener, PortReader, PortWriter};
   use axum::body::Body;
   use http_body_util::BodyExt;
+  use std::sync::{Arc, Mutex};
   use tower::ServiceExt;
 
   struct IdleReader;
@@ -353,5 +383,176 @@ mod tests {
 
     session.stop();
     let _ = std::fs::remove_file(status["logFile"].as_str().unwrap_or("radio-sniffer.json"));
+  }
+
+  struct BaudWriter {
+    log: Arc<Mutex<Vec<u32>>>,
+  }
+
+  impl PortWriter for BaudWriter {
+    fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+      Ok(())
+    }
+
+    fn set_baud_rate(&mut self, baud: u32) -> Result<crate::bridge::BaudApplied, String> {
+      self.log.lock().expect("baud log").push(baud);
+      Ok(crate::bridge::BaudApplied {
+        applied: true,
+        skipped: false,
+        warnings: Vec::new(),
+      })
+    }
+  }
+
+  struct BaudOpener {
+    log: Arc<Mutex<Vec<u32>>>,
+  }
+
+  impl PortOpener for BaudOpener {
+    fn open(
+      &self,
+      _path: &str,
+      _baud_rate: u32,
+      _rts: bool,
+      _dtr: bool,
+      _modem: ModemControl,
+    ) -> Result<OpenedPort, String> {
+      Ok(OpenedPort {
+        ends: PortEnds {
+          reader: Box::new(IdleReader),
+          writer: Box::new(BaudWriter {
+            log: Arc::clone(&self.log),
+          }),
+        },
+        warnings: Vec::new(),
+        rts_modem_log: None,
+        dtr_modem_log: None,
+      })
+    }
+  }
+
+  #[tokio::test]
+  async fn set_baud_rejects_when_stopped_and_applies_when_running() {
+    let app = router(Session::new(Arc::new(OkOpener), Logger::quiet()));
+
+    let stopped = app
+      .clone()
+      .oneshot(
+        axum::http::Request::builder()
+          .method("POST")
+          .uri("/api/sniffer/baud")
+          .header("content-type", "application/json")
+          .body(Body::from(r#"{"port":"radio","baudRate":57600}"#))
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+    assert_eq!(stopped.status(), StatusCode::CONFLICT);
+
+    let baud_log = Arc::new(Mutex::new(Vec::new()));
+    let session = Session::new(Arc::new(BaudOpener { log: baud_log }), Logger::quiet());
+    let app = router(Arc::clone(&session));
+    app
+      .clone()
+      .oneshot(
+        axum::http::Request::builder()
+          .method("POST")
+          .uri("/api/sniffer/start")
+          .header("content-type", "application/json")
+          .body(Body::from(
+            r#"{"computerPort":"/dev/computer","radioPort":"/dev/radio","baudRate":9600,"logFile":"http-baud-test.json"}"#,
+          ))
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+
+    let changed = app
+      .clone()
+      .oneshot(
+        axum::http::Request::builder()
+          .method("POST")
+          .uri("/api/sniffer/baud")
+          .header("content-type", "application/json")
+          .body(Body::from(r#"{"port":"radio","baudRate":57600}"#))
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(json_body(changed).await["radioBaudRate"], 57600);
+
+    session.stop();
+    let _ = std::fs::remove_file("http-baud-test.json");
+  }
+
+  struct RadioClosedOpener;
+
+  impl PortOpener for RadioClosedOpener {
+    fn open(
+      &self,
+      path: &str,
+      baud_rate: u32,
+      rts: bool,
+      dtr: bool,
+      modem: ModemControl,
+    ) -> Result<OpenedPort, String> {
+      if path.contains("radio") {
+        return Err("radio port unavailable".into());
+      }
+      OkOpener.open(path, baud_rate, rts, dtr, modem)
+    }
+  }
+
+  #[tokio::test]
+  async fn set_baud_returns_400_for_invalid_body() {
+    let app = router(Session::new(Arc::new(OkOpener), Logger::quiet()));
+    let response = app
+      .oneshot(
+        axum::http::Request::builder()
+          .method("POST")
+          .uri("/api/sniffer/baud")
+          .header("content-type", "application/json")
+          .body(Body::from(r#"{"port":"nope","baudRate":57600}"#))
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+  }
+
+  #[tokio::test]
+  async fn set_baud_returns_409_when_radio_side_not_open() {
+    let session = Session::new(Arc::new(RadioClosedOpener), Logger::quiet());
+    let app = router(Arc::clone(&session));
+    app
+      .clone()
+      .oneshot(
+        axum::http::Request::builder()
+          .method("POST")
+          .uri("/api/sniffer/start")
+          .header("content-type", "application/json")
+          .body(Body::from(
+            r#"{"computerPort":"/dev/computer","radioPort":"/dev/radio","baudRate":9600,"logFile":"http-baud-409.json"}"#,
+          ))
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+
+    let response = app
+      .oneshot(
+        axum::http::Request::builder()
+          .method("POST")
+          .uri("/api/sniffer/baud")
+          .header("content-type", "application/json")
+          .body(Body::from(r#"{"port":"radio","baudRate":57600}"#))
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    session.stop();
+    let _ = std::fs::remove_file("http-baud-409.json");
   }
 }

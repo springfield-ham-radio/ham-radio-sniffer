@@ -1,5 +1,7 @@
 use serde_json::Value;
 
+use crate::bridge::BaudTarget;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartRequest {
   pub computer_port: String,
@@ -9,6 +11,12 @@ pub struct StartRequest {
   pub rts: Option<bool>,
   pub dtr: Option<bool>,
   pub best_effort_modem: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BaudRequest {
+  pub target: BaudTarget,
+  pub baud_rate: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +64,36 @@ pub fn parse_start_request(body: &Value) -> Result<StartRequest, StartRequestErr
     dtr: read_optional_bool(record.get("dtr"), "dtr")?,
     best_effort_modem: read_optional_bool(record.get("bestEffortModem"), "bestEffortModem")?,
   })
+}
+
+/// Validates a JSON body for `POST /api/sniffer/baud`.
+pub fn parse_baud_request(body: &Value) -> Result<BaudRequest, StartRequestError> {
+  let record = body
+    .as_object()
+    .ok_or_else(|| StartRequestError::new("Request body must be a JSON object"))?;
+
+  let port = read_required_string(record.get("port"), "port")?;
+  let target = match port.as_str() {
+    "radio" => BaudTarget::Radio,
+    "computer" => BaudTarget::Computer,
+    "both" => BaudTarget::Both,
+    _ => {
+      return Err(StartRequestError::new(
+        "port must be \"radio\", \"computer\", or \"both\"",
+      ))
+    }
+  };
+
+  let baud_rate = read_required_baud(record.get("baudRate"))?;
+
+  Ok(BaudRequest { target, baud_rate })
+}
+
+fn read_required_baud(value: Option<&Value>) -> Result<u32, StartRequestError> {
+  match read_optional_baud(value)? {
+    Some(baud) => Ok(baud),
+    None => Err(StartRequestError::new("baudRate is required")),
+  }
 }
 
 fn read_optional_string(
@@ -195,6 +233,63 @@ mod tests {
   fn rejects_a_non_object_body() {
     let error = parse_start_request(&Value::Null).unwrap_err();
     assert_eq!(error.message, "Request body must be a JSON object");
+  }
+
+  #[test]
+  fn accepts_a_valid_baud_request() {
+    let request = parse_baud_request(&json!({
+      "port": "radio",
+      "baudRate": 57600,
+    }))
+    .unwrap();
+    assert_eq!(request.target, BaudTarget::Radio);
+    assert_eq!(request.baud_rate, 57600);
+  }
+
+  #[test]
+  fn accepts_baud_port_both() {
+    let request = parse_baud_request(&json!({
+      "port": "both",
+      "baudRate": 19200,
+    }))
+    .unwrap();
+    assert_eq!(request.target, BaudTarget::Both);
+    assert_eq!(request.baud_rate, 19200);
+  }
+
+  #[test]
+  fn rejects_baud_missing_port() {
+    let error = parse_baud_request(&json!({ "baudRate": 9600 })).unwrap_err();
+    assert_eq!(error.message, "port is required");
+  }
+
+  #[test]
+  fn rejects_baud_invalid_port() {
+    let error = parse_baud_request(&json!({
+      "port": "Radio",
+      "baudRate": 9600,
+    }))
+    .unwrap_err();
+    assert_eq!(
+      error.message,
+      "port must be \"radio\", \"computer\", or \"both\""
+    );
+  }
+
+  #[test]
+  fn rejects_baud_missing_rate() {
+    let error = parse_baud_request(&json!({ "port": "radio" })).unwrap_err();
+    assert_eq!(error.message, "baudRate is required");
+  }
+
+  #[test]
+  fn rejects_baud_non_positive() {
+    let error = parse_baud_request(&json!({
+      "port": "radio",
+      "baudRate": 0,
+    }))
+    .unwrap_err();
+    assert_eq!(error.message, "baudRate must be a positive integer");
   }
 
   #[test]
