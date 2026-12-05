@@ -1,10 +1,10 @@
-use std::io::{self, Read, Write};
-use std::time::Duration;
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serialport::{DataBits, FlowControl, Parity, SerialPort, SerialPortType, StopBits};
 
-use crate::bridge::{ModemControl, OpenedPort, PortEnds, PortReader, PortWriter};
+use crate::bridge::{BaudApplied, ModemControl, OpenedPort, PortEnds, PortReader, PortWriter};
 
 /// How long `read` may block while idle so `stop` can be noticed.
 ///
@@ -12,6 +12,59 @@ use crate::bridge::{ModemControl, OpenedPort, PortEnds, PortReader, PortWriter};
 /// kernel already has is returned then. This timeout is only the idle bound;
 /// it is not what delivers the next byte.
 pub const READ_POLL_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Idle bound for Windows `ReadFile` when opening (write timeout also uses this).
+#[cfg(windows)]
+pub const WINDOWS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+const POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+/// How an open port waits for inbound bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadStrategy {
+  /// Issue blocking `read` with `READ_POLL_TIMEOUT` when idle.
+  Blocking,
+  /// Poll `bytes_to_read` and only read when data is waiting (Windows).
+  PollPending,
+}
+
+impl ReadStrategy {
+  pub fn platform_default() -> Self {
+    if cfg!(windows) {
+      Self::PollPending
+    } else {
+      Self::Blocking
+    }
+  }
+}
+
+/// Windows: avoid blocking `ReadFile` on an empty queue so peer writes are not stalled.
+pub(crate) fn read_when_pending(
+  port: &mut dyn SerialPort,
+  buf: &mut [u8],
+  poll_interval: Duration,
+  idle_timeout: Duration,
+) -> std::io::Result<usize> {
+  let deadline = Instant::now() + idle_timeout;
+  loop {
+    if Instant::now() >= deadline {
+      return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "idle"));
+    }
+
+    match port.bytes_to_read() {
+      Ok(0) => {
+        std::thread::sleep(poll_interval);
+      }
+      Ok(pending) => {
+        let limit = buf.len().min(pending as usize);
+        return port.read(&mut buf[..limit]);
+      }
+      Err(error) => {
+        return Err(std::io::Error::other(error.to_string()));
+      }
+    }
+  }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -199,58 +252,140 @@ impl crate::bridge::PortOpener for SerialOpener {
     dtr: bool,
     modem: ModemControl,
   ) -> Result<OpenedPort, String> {
-    let open_baud = open_baud_rate(path, baud_rate);
-    let mut port = serialport::new(path, open_baud)
-      .data_bits(DataBits::Eight)
-      .parity(Parity::None)
-      .stop_bits(StopBits::One)
-      .flow_control(FlowControl::None)
-      .timeout(READ_POLL_TIMEOUT)
-      .open()
-      .map_err(|error| error.to_string())?;
+    open_serial(
+      path,
+      baud_rate,
+      rts,
+      dtr,
+      modem,
+      ReadStrategy::platform_default(),
+    )
+  }
+}
 
-    let applied = apply_modem_lines(path, port.as_mut(), rts, dtr, modem)?;
+pub(crate) fn open_serial(
+  path: &str,
+  baud_rate: u32,
+  rts: bool,
+  dtr: bool,
+  modem: ModemControl,
+  read_strategy: ReadStrategy,
+) -> Result<OpenedPort, String> {
+  let open_baud = open_baud_rate(path, baud_rate);
+  #[cfg(windows)]
+  let open_timeout = WINDOWS_WRITE_TIMEOUT;
+  #[cfg(not(windows))]
+  let open_timeout = READ_POLL_TIMEOUT;
 
-    let mut writer = port.try_clone().map_err(|error| error.to_string())?;
+  let mut port = serialport::new(path, open_baud)
+    .data_bits(DataBits::Eight)
+    .parity(Parity::None)
+    .stop_bits(StopBits::One)
+    .flow_control(FlowControl::None)
+    .timeout(open_timeout)
+    .open()
+    .map_err(|error| error.to_string())?;
+
+  let applied = apply_modem_lines(path, port.as_mut(), rts, dtr, modem)?;
+
+  let mut writer = port.try_clone().map_err(|error| error.to_string())?;
+  if !cfg!(windows) {
     writer
       .set_timeout(Duration::from_secs(2))
       .map_err(|error| error.to_string())?;
-
-    Ok(OpenedPort {
-      ends: PortEnds {
-        reader: Box::new(SerialReader { port }),
-        writer: Box::new(SerialWriter { port: writer }),
-      },
-      warnings: applied.warnings,
-      rts_modem_log: Some(applied.rts_modem_log),
-      dtr_modem_log: Some(applied.dtr_modem_log),
-    })
   }
+
+  Ok(OpenedPort {
+    ends: PortEnds {
+      reader: Box::new(SerialReader {
+        port,
+        read_strategy,
+      }),
+      writer: Box::new(SerialWriter {
+        port: writer,
+        path: path.to_string(),
+        rts,
+        dtr,
+        modem,
+      }),
+    },
+    warnings: applied.warnings,
+    rts_modem_log: Some(applied.rts_modem_log),
+    dtr_modem_log: Some(applied.dtr_modem_log),
+  })
 }
 
 struct SerialReader {
   port: Box<dyn SerialPort>,
+  read_strategy: ReadStrategy,
 }
 
 impl PortReader for SerialReader {
-  fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-    self.port.read(buf)
+  fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    match self.read_strategy {
+      ReadStrategy::Blocking => self.port.read(buf),
+      ReadStrategy::PollPending => {
+        read_when_pending(self.port.as_mut(), buf, POLL_INTERVAL, READ_POLL_TIMEOUT)
+      }
+    }
   }
 }
 
 struct SerialWriter {
   port: Box<dyn SerialPort>,
+  path: String,
+  rts: bool,
+  dtr: bool,
+  modem: ModemControl,
 }
 
 impl PortWriter for SerialWriter {
-  fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+  fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
     self.port.write_all(buf)?;
     self.port.flush()
+  }
+
+  fn set_baud_rate(&mut self, baud: u32) -> Result<BaudApplied, String> {
+    if is_posix_pty_path(&self.path) {
+      return Ok(BaudApplied {
+        applied: false,
+        warnings: Vec::new(),
+      });
+    }
+
+    self
+      .port
+      .set_baud_rate(baud)
+      .map_err(|error| error.to_string())?;
+
+    let applied = apply_modem_lines(
+      &self.path,
+      self.port.as_mut(),
+      self.rts,
+      self.dtr,
+      self.modem,
+    )?;
+    Ok(BaudApplied {
+      applied: true,
+      warnings: applied.warnings,
+    })
   }
 }
 
 #[cfg(test)]
 mod tests {
+  use super::*;
+
+  #[test]
+  fn read_strategy_platform_default_matches_os() {
+    let strategy = ReadStrategy::platform_default();
+    if cfg!(windows) {
+      assert_eq!(strategy, ReadStrategy::PollPending);
+    } else {
+      assert_eq!(strategy, ReadStrategy::Blocking);
+    }
+  }
+
   #[test]
   fn formats_usb_ids_as_four_hex_digits() {
     assert_eq!(format!("{:04x}", 0x0403u16), "0403");
@@ -259,7 +394,9 @@ mod tests {
 
   #[cfg(unix)]
   mod unix {
-    use super::super::{apply_modem_lines, SerialOpener};
+    use super::super::{
+      apply_modem_lines, open_serial, ReadStrategy, SerialOpener, READ_POLL_TIMEOUT,
+    };
     use crate::bridge::{ModemControl, PortOpener};
     use crate::ports::should_set_modem_line;
     use serialport::SerialPort;
@@ -415,6 +552,30 @@ mod tests {
         Err(RecvTimeoutError::Timeout) => panic!("timeout waiting for byte on opened slave"),
         Err(RecvTimeoutError::Disconnected) => panic!("opened-slave read thread exited early"),
       }
+    }
+
+    #[test]
+    fn poll_pending_times_out_without_blocking_read() {
+      let (_master, slave) = serialport::TTYPort::pair().expect("pty pair");
+      let path = slave.name().expect("slave path");
+      drop(slave);
+
+      let opened = open_serial(
+        &path,
+        9600,
+        false,
+        false,
+        crate::bridge::ModemControl::Required,
+        ReadStrategy::PollPending,
+      )
+      .expect("open pty");
+
+      let mut reader = opened.ends.reader;
+      let started = Instant::now();
+      let result = reader.read(&mut [0_u8; 8]);
+      assert!(result.is_err());
+      assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+      assert!(started.elapsed() < READ_POLL_TIMEOUT + Duration::from_millis(150));
     }
 
     #[test]

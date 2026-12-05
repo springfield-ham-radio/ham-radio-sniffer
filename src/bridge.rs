@@ -1,5 +1,5 @@
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -60,8 +60,21 @@ pub struct PacketEvent {
 }
 
 #[derive(Debug, Clone)]
+pub struct BaudChange {
+  pub port: Side,
+  pub path: String,
+  pub previous_baud_rate: u32,
+  pub baud_rate: u32,
+  pub applied: bool,
+  pub warnings: Vec<String>,
+  pub elapsed_ms: u128,
+  pub timestamp: String,
+}
+
+#[derive(Debug, Clone)]
 pub enum BridgeEvent {
   Packet(PacketEvent),
+  Baud(BaudChange),
   Error { message: String, source: Side },
   Stats,
 }
@@ -70,8 +83,19 @@ pub trait PortReader: Send {
   fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
+/// Result of changing baud on an open port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaudApplied {
+  pub applied: bool,
+  pub warnings: Vec<String>,
+}
+
 pub trait PortWriter: Send {
   fn write_all(&mut self, buf: &[u8]) -> io::Result<()>;
+
+  fn set_baud_rate(&mut self, _baud: u32) -> Result<BaudApplied, String> {
+    Err("baud change not supported".into())
+  }
 }
 
 pub struct PortEnds {
@@ -152,6 +176,8 @@ pub struct BridgeStats {
   pub write_errors: u64,
   pub computer_port_open: bool,
   pub radio_port_open: bool,
+  pub computer_baud_rate: u32,
+  pub radio_baud_rate: u32,
 }
 
 struct Shared {
@@ -167,6 +193,11 @@ struct Shared {
   write_errors: AtomicU64,
   computer_open: AtomicBool,
   radio_open: AtomicBool,
+  computer_baud: AtomicU32,
+  radio_baud: AtomicU32,
+  computer_writer: Mutex<Option<Box<dyn PortWriter>>>,
+  radio_writer: Mutex<Option<Box<dyn PortWriter>>>,
+  baud_gate: Mutex<()>,
   seen_computer: FirstSeen,
   seen_radio: FirstSeen,
   shutdown: AtomicBool,
@@ -190,6 +221,13 @@ pub struct RunningBridge {
   coalescer: Option<JoinHandle<()>>,
 }
 
+/// Live control handle; cloneable without holding the session lock.
+#[derive(Clone)]
+pub struct BridgeControl {
+  shared: Arc<Shared>,
+  on_event: Arc<dyn Fn(BridgeEvent) + Send + Sync>,
+}
+
 impl RunningBridge {
   pub fn spawn(
     config: &BridgeConfig,
@@ -199,6 +237,7 @@ impl RunningBridge {
     on_event: Arc<dyn Fn(BridgeEvent) + Send + Sync>,
   ) -> Self {
     let now = SystemTime::now();
+    let initial_baud = config.baud_rate;
     let shared = Arc::new(Shared {
       logger: logger.clone(),
       started: Instant::now(),
@@ -212,6 +251,11 @@ impl RunningBridge {
       write_errors: AtomicU64::new(0),
       computer_open: AtomicBool::new(false),
       radio_open: AtomicBool::new(false),
+      computer_baud: AtomicU32::new(initial_baud),
+      radio_baud: AtomicU32::new(initial_baud),
+      computer_writer: Mutex::new(None),
+      radio_writer: Mutex::new(None),
+      baud_gate: Mutex::new(()),
       seen_computer: FirstSeen::default(),
       seen_radio: FirstSeen::default(),
       shutdown: AtomicBool::new(false),
@@ -241,13 +285,15 @@ impl RunningBridge {
     let (computer_reader, computer_writer) = split_ends(computer);
     let (radio_reader, radio_writer) = split_ends(radio);
 
+    *shared.computer_writer.lock().expect("computer writer") = computer_writer;
+    *shared.radio_writer.lock().expect("radio writer") = radio_writer;
+
     if let Some(reader) = computer_reader {
       shared.computer_open.store(true, Ordering::SeqCst);
       readers.push(spawn_reader(
         Arc::clone(&shared),
         Side::Computer,
         reader,
-        radio_writer,
         Arc::clone(&on_event),
       ));
     }
@@ -258,7 +304,6 @@ impl RunningBridge {
         Arc::clone(&shared),
         Side::Radio,
         reader,
-        computer_writer,
         Arc::clone(&on_event),
       ));
     }
@@ -295,6 +340,13 @@ impl RunningBridge {
     self.shared.serial_log.lock().expect("log").snapshot()
   }
 
+  pub fn control(&self, on_event: Arc<dyn Fn(BridgeEvent) + Send + Sync>) -> BridgeControl {
+    BridgeControl {
+      shared: Arc::clone(&self.shared),
+      on_event,
+    }
+  }
+
   pub fn stop(&mut self) -> Option<serde_json::Value> {
     self.shared.shutdown.store(true, Ordering::SeqCst);
 
@@ -311,6 +363,9 @@ impl RunningBridge {
     if let Some(thread) = self.coalescer.take() {
       let _ = thread.join();
     }
+
+    *self.shared.computer_writer.lock().expect("computer writer") = None;
+    *self.shared.radio_writer.lock().expect("radio writer") = None;
 
     self.shared.computer_open.store(false, Ordering::SeqCst);
     self.shared.radio_open.store(false, Ordering::SeqCst);
@@ -342,17 +397,15 @@ fn spawn_reader(
   shared: Arc<Shared>,
   side: Side,
   mut reader: Box<dyn PortReader>,
-  writer: Option<Box<dyn PortWriter>>,
   on_event: Arc<dyn Fn(BridgeEvent) + Send + Sync>,
 ) -> JoinHandle<()> {
   thread::Builder::new()
     .name(format!("sniffer-{}", side.as_str()))
     .spawn(move || {
-      let mut writer = writer;
       let mut buf = [0_u8; 4096];
-      // Block in read. serialport's read polls the fd and reads on that
-      // wake-up, so the kernel having a byte is what returns here. A timeout
-      // only means the port was idle, which lets stop() finish.
+      // On Unix, serialport read polls the fd then reads. On Windows the reader
+      // polls bytes_to_read so no blocking read is pending on an empty queue.
+      // A timeout only means the port was idle, which lets stop() finish.
       while !shared.shutdown.load(Ordering::SeqCst) {
         match reader.read(&mut buf) {
           Ok(0) => {
@@ -378,7 +431,7 @@ fn spawn_reader(
           }
           Ok(count) => {
             let chunk = buf[..count].to_vec();
-            handle_chunk(&shared, side, &chunk, writer.as_mut(), &on_event);
+            handle_chunk(&shared, side, &chunk, &on_event);
           }
           Err(error)
             if error.kind() == io::ErrorKind::TimedOut
@@ -416,7 +469,6 @@ fn handle_chunk(
   shared: &Shared,
   side: Side,
   chunk: &[u8],
-  writer: Option<&mut Box<dyn PortWriter>>,
   on_event: &Arc<dyn Fn(BridgeEvent) + Send + Sync>,
 ) {
   let hex = format_hex(chunk);
@@ -447,13 +499,21 @@ fn handle_chunk(
     format_hex_preview(chunk)
   );
 
-  match writer {
+  {
+    let mut log = shared.serial_log.lock().expect("log");
+    log.push(side.is_send(), chunk, side.description(), SystemTime::now());
+  }
+
+  let mut peer_writer = shared.writer_lock(peer);
+  match peer_writer.as_mut() {
     Some(writer) if shared.is_open(peer) => {
       shared.logger.info(&format!("Bridge write {metadata}"));
+      let write_started = Instant::now();
       match writer.write_all(chunk) {
-        Ok(()) => shared
-          .logger
-          .info(&format!("Bridge write finished {metadata}")),
+        Ok(()) => shared.logger.info(&format!(
+          "Bridge write finished {metadata} elapsedMs={}",
+          write_started.elapsed().as_millis()
+        )),
         Err(error) => {
           shared.write_errors.fetch_add(1, Ordering::SeqCst);
           shared
@@ -473,11 +533,6 @@ fn handle_chunk(
         peer.as_str()
       ));
     }
-  }
-
-  {
-    let mut log = shared.serial_log.lock().expect("log");
-    log.push(side.is_send(), chunk, side.description(), SystemTime::now());
   }
 
   for packet in push_coalesced(shared, side, chunk) {
@@ -588,7 +643,39 @@ impl Shared {
       write_errors: self.write_errors.load(Ordering::SeqCst),
       computer_port_open: self.computer_open.load(Ordering::SeqCst),
       radio_port_open: self.radio_open.load(Ordering::SeqCst),
+      computer_baud_rate: self.computer_baud.load(Ordering::SeqCst),
+      radio_baud_rate: self.radio_baud.load(Ordering::SeqCst),
     }
+  }
+
+  fn writer_mutex(&self, side: Side) -> &Mutex<Option<Box<dyn PortWriter>>> {
+    match side {
+      Side::Computer => &self.computer_writer,
+      Side::Radio => &self.radio_writer,
+    }
+  }
+
+  fn writer_lock(&self, side: Side) -> std::sync::MutexGuard<'_, Option<Box<dyn PortWriter>>> {
+    self.writer_mutex(side).lock().expect("writer")
+  }
+
+  fn current_baud(&self, side: Side) -> u32 {
+    match side {
+      Side::Computer => self.computer_baud.load(Ordering::SeqCst),
+      Side::Radio => self.radio_baud.load(Ordering::SeqCst),
+    }
+  }
+
+  fn set_current_baud(&self, side: Side, baud: u32) {
+    match side {
+      Side::Computer => self.computer_baud.store(baud, Ordering::SeqCst),
+      Side::Radio => self.radio_baud.store(baud, Ordering::SeqCst),
+    }
+  }
+
+  fn flush_coalesced(&self) -> Option<PacketEvent> {
+    let mut coalescer = self.coalescer.lock().expect("coalescer");
+    coalescer.take(self.started)
   }
 
   fn path(&self, side: Side) -> &str {
@@ -631,9 +718,122 @@ impl Shared {
   }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaudTarget {
+  Radio,
+  Computer,
+  Both,
+}
+
+impl BaudTarget {
+  pub fn sides(self) -> Vec<Side> {
+    match self {
+      Self::Radio => vec![Side::Radio],
+      Self::Computer => vec![Side::Computer],
+      Self::Both => vec![Side::Radio, Side::Computer],
+    }
+  }
+}
+
+impl BridgeControl {
+  /// Changes baud on the given side(s). Radio ioctl failures return `Err` with
+  /// no marker. Computer failures return `Ok` with warnings on the change.
+  pub fn set_baud(&self, target: BaudTarget, baud_rate: u32) -> Result<Vec<BaudChange>, String> {
+    let mut changes = Vec::new();
+    for side in target.sides() {
+      let pending_packet = {
+        let _gate = self.shared.baud_gate.lock().expect("baud gate");
+        let packet = self.shared.flush_coalesced();
+        let change = self.set_baud_on_side(side, baud_rate)?;
+        (packet, change)
+      };
+      if let Some(packet) = pending_packet.0 {
+        (self.on_event)(BridgeEvent::Packet(packet));
+      }
+      if let Some(change) = pending_packet.1 {
+        self.emit_baud_change(&change);
+        changes.push(change);
+      }
+    }
+    Ok(changes)
+  }
+
+  fn set_baud_on_side(&self, side: Side, baud_rate: u32) -> Result<Option<BaudChange>, String> {
+    if !self.shared.is_open(side) {
+      return Err(format!("{} port is not open", side.as_str()));
+    }
+
+    let previous = self.shared.current_baud(side);
+    if previous == baud_rate {
+      return Ok(None);
+    }
+
+    let mut warnings = Vec::new();
+    let applied = {
+      let mut writer_guard = self.shared.writer_lock(side);
+      let writer = writer_guard
+        .as_mut()
+        .ok_or_else(|| format!("{} port is not open", side.as_str()))?;
+      match writer.set_baud_rate(baud_rate) {
+        Ok(result) => {
+          warnings.extend(result.warnings);
+          if result.applied {
+            self.shared.set_current_baud(side, baud_rate);
+          }
+          result.applied
+        }
+        Err(error) if side == Side::Computer => {
+          warnings.push(error);
+          false
+        }
+        Err(error) => return Err(error),
+      }
+    };
+
+    let elapsed_ms = self.shared.started.elapsed().as_millis();
+    let timestamp = format_elapsed(elapsed_ms);
+    let change = BaudChange {
+      port: side,
+      path: self.shared.path(side).to_string(),
+      previous_baud_rate: previous,
+      baud_rate,
+      applied,
+      warnings,
+      elapsed_ms,
+      timestamp,
+    };
+
+    {
+      let mut log = self.shared.serial_log.lock().expect("log");
+      log.push_baud_event(
+        side.as_str(),
+        &change.path,
+        previous,
+        baud_rate,
+        applied,
+        SystemTime::now(),
+      );
+    }
+
+    self.shared.logger.info(&format!(
+      "Baud changed port={} path={} from={previous} to={baud_rate} applied={applied}",
+      side.as_str(),
+      change.path,
+    ));
+
+    Ok(Some(change))
+  }
+
+  fn emit_baud_change(&self, change: &BaudChange) {
+    (self.on_event)(BridgeEvent::Baud(change.clone()));
+    (self.on_event)(BridgeEvent::Stats);
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::sync::atomic::{AtomicUsize, Ordering};
   use std::sync::mpsc::{self, Receiver, Sender};
 
   struct ChanReader {
@@ -667,14 +867,29 @@ mod tests {
 
   struct ChanWriter {
     tx: Sender<Vec<u8>>,
+    baud_log: Option<Arc<Mutex<Vec<u32>>>>,
+    write_delay: Option<Duration>,
   }
 
   impl PortWriter for ChanWriter {
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+      if let Some(delay) = self.write_delay {
+        thread::sleep(delay);
+      }
       self
         .tx
         .send(buf.to_vec())
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+    }
+
+    fn set_baud_rate(&mut self, baud: u32) -> Result<BaudApplied, String> {
+      if let Some(log) = &self.baud_log {
+        log.lock().expect("baud log").push(baud);
+      }
+      Ok(BaudApplied {
+        applied: true,
+        warnings: Vec::new(),
+      })
     }
   }
 
@@ -685,6 +900,10 @@ mod tests {
   }
 
   fn ends() -> Ends {
+    ends_with_baud(None)
+  }
+
+  fn ends_with_baud(baud_log: Option<Arc<Mutex<Vec<u32>>>>) -> Ends {
     let (read_tx, read_rx) = mpsc::channel();
     let (write_tx, write_rx) = mpsc::channel();
     Ends {
@@ -695,7 +914,11 @@ mod tests {
           rx: read_rx,
           pending: std::collections::VecDeque::new(),
         }),
-        writer: Box::new(ChanWriter { tx: write_tx }),
+        writer: Box::new(ChanWriter {
+          tx: write_tx,
+          baud_log,
+          write_delay: None,
+        }),
       }),
     }
   }
@@ -875,5 +1098,63 @@ mod tests {
     assert!(!stats.radio_port_open);
     bridge.stop();
     let _ = std::fs::remove_file("sniffer-closed-test.json");
+  }
+
+  #[test]
+  fn set_baud_updates_live_rate_and_emits_event() {
+    let baud_log = Arc::new(Mutex::new(Vec::new()));
+    let mut radio = ends_with_baud(Some(Arc::clone(&baud_log)));
+    let baud_events = Arc::new(AtomicUsize::new(0));
+    let on_event: Arc<dyn Fn(BridgeEvent) + Send + Sync> = Arc::new({
+      let baud_events = Arc::clone(&baud_events);
+      move |event| {
+        if matches!(event, BridgeEvent::Baud(_)) {
+          baud_events.fetch_add(1, Ordering::SeqCst);
+        }
+      }
+    });
+
+    let mut bridge = RunningBridge::spawn(
+      &config(Duration::ZERO, "sniffer-baud-test.json"),
+      None,
+      radio.ends.take(),
+      Logger::quiet(),
+      Arc::clone(&on_event),
+    );
+
+    let control = bridge.control(on_event);
+    let changes = control
+      .set_baud(BaudTarget::Radio, 57600)
+      .expect("set baud");
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].baud_rate, 57600);
+    assert_eq!(bridge.stats().radio_baud_rate, 57600);
+    assert_eq!(baud_log.lock().expect("baud log")[0], 57600);
+
+    assert_eq!(baud_events.load(Ordering::SeqCst), 1);
+
+    bridge.stop();
+    let _ = std::fs::remove_file("sniffer-baud-test.json");
+  }
+
+  #[test]
+  fn set_baud_is_noop_when_unchanged() {
+    let mut computer = ends();
+    let mut radio = ends();
+    let on_event: Arc<dyn Fn(BridgeEvent) + Send + Sync> = Arc::new(|_event| {});
+    let mut bridge = RunningBridge::spawn(
+      &config(Duration::ZERO, "sniffer-baud-noop.json"),
+      computer.ends.take(),
+      radio.ends.take(),
+      Logger::quiet(),
+      Arc::clone(&on_event),
+    );
+    let control = bridge.control(on_event);
+    assert!(control
+      .set_baud(BaudTarget::Radio, 9600)
+      .unwrap()
+      .is_empty());
+    bridge.stop();
+    let _ = std::fs::remove_file("sniffer-baud-noop.json");
   }
 }
