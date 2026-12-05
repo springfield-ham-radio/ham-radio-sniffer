@@ -6,7 +6,7 @@ Accepted (2026-12-05)
 
 ## Context
 
-On Windows, `serialport` 4.10.1 opens COM ports with a synchronous `CreateFileW` handle (`FILE_ATTRIBUTE_NORMAL`, exclusive share mode). `try_clone` duplicates that handle with `DuplicateHandle`. `SetCommTimeouts` applies per device, and idle `ReadFile` calls block other I/O on the same device.
+On Windows, `serialport` 4.10.1 opens COM ports with a synchronous `CreateFileW` handle (`FILE_ATTRIBUTE_NORMAL`, exclusive share mode). `try_clone` duplicates that handle with `DuplicateHandle`, so both handles reference the same file object. `SetCommTimeouts` is stored on that object; idle `ReadFile` on one handle blocks other I/O on the cloned handle because the driver serializes operations on the shared file object.
 
 The bridge opened one handle for reading and a clone for writing. Reader threads blocked in `read()` with up to a 2 s `COMMTIMEOUTS` window (the writer called `set_timeout(2s)` after open). Forwarded writes waited behind an idle read on the peer port, producing ~2 s stalls per direction — enough to break clone-protocol handshakes (for example Kenwood TH-D74 CR/`?\r` over VSPD).
 
@@ -21,7 +21,8 @@ On Unix, `try_clone` uses `fcntl(F_DUPFD_CLOEXEC)`; `set_timeout` is per-fd and 
 
 ## Alternatives considered
 
-- **Overlapped I/O / separate handles:** Would require a large Win32-specific layer; cannot be exercised on Linux CI. Deferred unless polling proves insufficient.
+- **Overlapped I/O:** Would require a large Win32-specific layer; cannot be exercised on Linux CI. Deferred unless polling proves insufficient.
+- **Second exclusive open:** `CreateFileW` uses exclusive share mode, so a second handle from another open is not available without a different driver integration.
 - **Lower read timeout only:** `serialport` maps one timeout to both read and write constants on Windows, so shortening idle reads would also shorten write timeouts.
 - **Single I/O thread per port:** Larger bridge refactor; polling fixes the reported bug with a small change.
 

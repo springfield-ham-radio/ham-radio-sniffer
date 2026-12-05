@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use crate::bridge::{
-  BaudChange, BridgeConfig, BridgeEvent, ModemControl, PortOpener, RunningBridge, Side,
+  BaudChange, BaudChangeError, BridgeConfig, BridgeEvent, ModemControl, PortOpener, RunningBridge,
+  Side,
 };
 use crate::logging::Logger;
 use crate::parse::{BaudRequest, StartRequest};
@@ -15,13 +16,14 @@ pub enum SessionError {
   Conflict,
   Invalid(String),
   NotRunning,
+  SideNotOpen(String),
   Failed(String),
 }
 
 impl SessionError {
   pub fn status_code(&self) -> u16 {
     match self {
-      Self::Conflict | Self::NotRunning => 409,
+      Self::Conflict | Self::NotRunning | Self::SideNotOpen(_) => 409,
       Self::Invalid(_) => 400,
       Self::Failed(_) => 500,
     }
@@ -32,6 +34,7 @@ impl SessionError {
       Self::Conflict => "Sniffer is already running",
       Self::Invalid(message) => message,
       Self::NotRunning => "Sniffer is not running",
+      Self::SideNotOpen(message) => message,
       Self::Failed(message) => message,
     }
   }
@@ -224,7 +227,10 @@ impl Session {
 
     control
       .set_baud(request.target, request.baud_rate)
-      .map_err(SessionError::Failed)?;
+      .map_err(|error| match error {
+        BaudChangeError::NotOpen(_) => SessionError::SideNotOpen(error.to_string()),
+        BaudChangeError::Failed(message) => SessionError::Failed(message),
+      })?;
 
     Ok(self.status())
   }
@@ -493,6 +499,7 @@ mod tests {
       self.baud_log.lock().expect("baud log").push(baud);
       Ok(crate::bridge::BaudApplied {
         applied: true,
+        skipped: false,
         warnings: Vec::new(),
       })
     }
@@ -668,6 +675,122 @@ mod tests {
       })
       .unwrap_err();
     assert_eq!(error.status_code(), 409);
+  }
+
+  #[test]
+  fn set_baud_publishes_sse_baud_event() {
+    let baud_log = Arc::new(Mutex::new(Vec::new()));
+    let session = Session::new(Arc::new(BaudOpener { baud_log }), Logger::quiet());
+    let mut receiver = session.subscribe();
+    let request = StartRequest {
+      computer_port: "/dev/computer".into(),
+      radio_port: "/dev/radio".into(),
+      baud_rate: Some(9600),
+      log_file: Some("session-baud-sse.json".into()),
+      rts: None,
+      dtr: None,
+      best_effort_modem: None,
+    };
+    session.start(request).unwrap();
+    session
+      .set_baud(crate::parse::BaudRequest {
+        target: crate::bridge::BaudTarget::Radio,
+        baud_rate: 57_600,
+      })
+      .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let mut saw_baud = false;
+    while std::time::Instant::now() < deadline {
+      if let Ok(payload) = receiver.try_recv() {
+        let value: Value = serde_json::from_str(&payload).expect("event json");
+        if value["type"] == "baud" {
+          assert_eq!(value["change"]["baudRate"], 57_600);
+          saw_baud = true;
+          break;
+        }
+      }
+      std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(saw_baud, "expected SSE baud event");
+    session.stop();
+    let _ = std::fs::remove_file("session-baud-sse.json");
+  }
+
+  struct SkippingBaudWriter;
+
+  impl PortWriter for SkippingBaudWriter {
+    fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+      Ok(())
+    }
+
+    fn set_baud_rate(&mut self, baud: u32) -> Result<crate::bridge::BaudApplied, String> {
+      let _ = baud;
+      Ok(crate::bridge::BaudApplied {
+        applied: false,
+        skipped: true,
+        warnings: Vec::new(),
+      })
+    }
+  }
+
+  struct SkippingBaudOpener;
+
+  impl PortOpener for SkippingBaudOpener {
+    fn open(
+      &self,
+      _path: &str,
+      _baud_rate: u32,
+      _rts: bool,
+      _dtr: bool,
+      _modem: ModemControl,
+    ) -> Result<OpenedPort, String> {
+      Ok(OpenedPort {
+        ends: PortEnds {
+          reader: Box::new(IdleReader),
+          writer: Box::new(SkippingBaudWriter),
+        },
+        warnings: Vec::new(),
+        rts_modem_log: None,
+        dtr_modem_log: None,
+      })
+    }
+  }
+
+  #[test]
+  fn set_baud_pty_skip_updates_tracked_rate_and_is_noop_when_repeated() {
+    let session = Session::new(Arc::new(SkippingBaudOpener), Logger::quiet());
+    let request = StartRequest {
+      computer_port: "/dev/computer".into(),
+      radio_port: "/dev/radio".into(),
+      baud_rate: Some(9600),
+      log_file: Some("session-baud-pty.json".into()),
+      rts: None,
+      dtr: None,
+      best_effort_modem: None,
+    };
+    session.start(request).unwrap();
+    let first = session
+      .set_baud(crate::parse::BaudRequest {
+        target: crate::bridge::BaudTarget::Radio,
+        baud_rate: 57_600,
+      })
+      .unwrap();
+    assert_eq!(first["radioBaudRate"], 57_600);
+    let second = session
+      .set_baud(crate::parse::BaudRequest {
+        target: crate::bridge::BaudTarget::Radio,
+        baud_rate: 57_600,
+      })
+      .unwrap();
+    assert_eq!(second["radioBaudRate"], 57_600);
+    let log = session.log_response();
+    let events = log["file"]["data"]["events"]
+      .as_array()
+      .expect("one baud marker");
+    assert_eq!(events.len(), 1);
+    session.stop();
+    let _ = std::fs::remove_file("session-baud-pty.json");
   }
 
   #[test]

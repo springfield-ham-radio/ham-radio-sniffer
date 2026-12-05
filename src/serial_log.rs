@@ -299,6 +299,15 @@ mod tests {
   }
 
   #[test]
+  fn snapshot_omits_events_key_without_markers() {
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut log = SerialLog::create("capture.json".into(), start);
+    log.push(true, &[0x50], "Computer to Radio", start);
+    let snapshot = log.snapshot().unwrap();
+    assert!(snapshot.get("events").is_none());
+  }
+
+  #[test]
   fn empty_log_has_no_snapshot() {
     let log = SerialLog::create("capture.json".into(), SystemTime::UNIX_EPOCH);
     assert!(log.snapshot().is_none());

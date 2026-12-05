@@ -398,6 +398,7 @@ mod tests {
       self.log.lock().expect("baud log").push(baud);
       Ok(crate::bridge::BaudApplied {
         applied: true,
+        skipped: false,
         warnings: Vec::new(),
       })
     }
@@ -483,5 +484,75 @@ mod tests {
 
     session.stop();
     let _ = std::fs::remove_file("http-baud-test.json");
+  }
+
+  struct RadioClosedOpener;
+
+  impl PortOpener for RadioClosedOpener {
+    fn open(
+      &self,
+      path: &str,
+      baud_rate: u32,
+      rts: bool,
+      dtr: bool,
+      modem: ModemControl,
+    ) -> Result<OpenedPort, String> {
+      if path.contains("radio") {
+        return Err("radio port unavailable".into());
+      }
+      OkOpener.open(path, baud_rate, rts, dtr, modem)
+    }
+  }
+
+  #[tokio::test]
+  async fn set_baud_returns_400_for_invalid_body() {
+    let app = router(Session::new(Arc::new(OkOpener), Logger::quiet()));
+    let response = app
+      .oneshot(
+        axum::http::Request::builder()
+          .method("POST")
+          .uri("/api/sniffer/baud")
+          .header("content-type", "application/json")
+          .body(Body::from(r#"{"port":"nope","baudRate":57600}"#))
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+  }
+
+  #[tokio::test]
+  async fn set_baud_returns_409_when_radio_side_not_open() {
+    let session = Session::new(Arc::new(RadioClosedOpener), Logger::quiet());
+    let app = router(Arc::clone(&session));
+    app
+      .clone()
+      .oneshot(
+        axum::http::Request::builder()
+          .method("POST")
+          .uri("/api/sniffer/start")
+          .header("content-type", "application/json")
+          .body(Body::from(
+            r#"{"computerPort":"/dev/computer","radioPort":"/dev/radio","baudRate":9600,"logFile":"http-baud-409.json"}"#,
+          ))
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+
+    let response = app
+      .oneshot(
+        axum::http::Request::builder()
+          .method("POST")
+          .uri("/api/sniffer/baud")
+          .header("content-type", "application/json")
+          .body(Body::from(r#"{"port":"radio","baudRate":57600}"#))
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    session.stop();
+    let _ = std::fs::remove_file("http-baud-409.json");
   }
 }

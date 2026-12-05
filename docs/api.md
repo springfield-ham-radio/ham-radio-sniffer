@@ -95,6 +95,8 @@ Changes baud on an open port without restarting the bridge. Returns the updated 
 
 Errors: `409` when the sniffer is not running or the target side is not open; `400` for an invalid body; `500` when the radio port baud change fails (nothing recorded). Computer-side failures are added to `warnings` and the response is still `200`.
 
+On POSIX PTY paths (socat/VSPD-style loopback), the UART ioctl is skipped: the marker and SSE event still appear with `applied: false`, and `radioBaudRate` / `computerBaudRate` reflect the requested rate for UI bookkeeping.
+
 Each successful change is logged and appended to the capture file under `events` (not `SEND`/`RECV`). Example marker:
 
 ```json

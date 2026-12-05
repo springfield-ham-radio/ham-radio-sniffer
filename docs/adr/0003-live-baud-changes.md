@@ -16,8 +16,8 @@ Previously the sniffer applied one `baudRate` from `POST /api/sniffer/start` for
 2. **Status:** `baudRate` stays the value from start (for saved captures). `radioBaudRate` and `computerBaudRate` reflect live UART settings.
 3. **Ordering:** Flush any pending coalesced packet, forward bytes already logged, then change baud under `baud_gate`, then record a capture marker and emit SSE `baud` + `status`. Never call `on_event` while holding `baud_gate` (avoids deadlocks with the coalescer thread).
 4. **Writers in `Shared`:** Each side’s `PortWriter` lives in a mutex so HTTP can call `set_baud_rate` while reader threads forward on the peer writer.
-5. **RTS/DTR:** After a successful radio baud `SetCommState` / termios update, re-apply modem lines as on open (Windows DCB resets DTR/RTS control).
-6. **POSIX PTY computer/radio paths:** Skip the ioctl when the path is a POSIX PTY (`applied: false`), still log and mark.
+5. **RTS/DTR:** After a successful baud `SetCommState` / termios update on a real serial path, re-apply modem lines with best effort (Windows DCB resets DTR/RTS control).
+6. **POSIX PTY paths:** Skip the baud ioctl when the path is a POSIX PTY (`applied: false`); still update tracked baud, log, and mark.
 7. **Capture markers:** Append to top-level `events` in the SerialLogger JSON (not `SEND`/`RECV` entries) so HamBench and driver log comparison tools stay compatible.
 
 ## Errors
