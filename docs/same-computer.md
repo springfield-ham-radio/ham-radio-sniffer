@@ -2,7 +2,7 @@
 
 Run the sniffer on the same machine as the vendor programming software by inserting a **virtual serial pair** between the app and the sniffer. Open the other end of the pair as `computerPort`; keep the real USB programming cable on `radioPort`.
 
-Virtual pairs carry **bytes only**. They do not propagate **RTS**, **DTR**, or **baud rate** to the other side. Set the baud you need on the real `radioPort`. Session status still shows your requested `baudRate`; the sniffer opens POSIX pseudo-terminals with a neutral line rate so `open` succeeds on macOS.
+Virtual pairs carry **bytes only**. They do not propagate **RTS**, **DTR**, or **baud rate** to the other side. Set the initial baud on `radioPort` at start, then call **`POST /api/sniffer/baud`** when the host program switches rate (for clone work, use `port: "radio"`; if a virtual pair enforces baud on both legs, use `port: "both"`). Session status still shows your requested `baudRate` from start; `radioBaudRate` / `computerBaudRate` show live values. The sniffer opens POSIX pseudo-terminals with a neutral line rate so `open` succeeds on macOS.
 
 On the **computer** port, RTS/DTR failures are **warnings** (see `warnings` in status and the log). The session still starts. The **radio** port is **strict** by default: if RTS or DTR cannot be set, that side does not open. For an all-virtual loopback (socat on both sides), pass **`--best-effort-modem`** on the CLI or `"bestEffortModem": true` in `POST /api/sniffer/start` so **both** sides treat RTS/DTR failures as warnings; status includes `bestEffortModem: true`.
 
@@ -55,9 +55,9 @@ POST /api/sniffer/start
 
 Expect `warnings` in status when the virtual side rejects modem lines (normal for socat).
 
-## Windows (com0com)
+## Windows (com0com or Eltima VSPD)
 
-Install [com0com](https://sourceforge.net/projects/com0com/) (may require test signing on current Windows). In the setup tools CMD window:
+Install a virtual pair such as [com0com](https://sourceforge.net/projects/com0com/) (may require test signing on current Windows) or Eltima Virtual Serial Port Driver. In com0com’s setup tools CMD window:
 
 ```text
 install PortName=COM20 PortName=COM21
