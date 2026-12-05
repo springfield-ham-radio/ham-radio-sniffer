@@ -843,12 +843,12 @@ impl BridgeControl {
     }
 
     let mut warnings = Vec::new();
-    let applied = {
+    let change = {
       let mut writer_guard = self.shared.writer_lock(side);
       let writer = writer_guard
         .as_mut()
         .ok_or(BaudChangeError::NotOpen(side))?;
-      match writer.set_baud_rate(baud_rate) {
+      let applied = match writer.set_baud_rate(baud_rate) {
         Ok(result) => {
           warnings.extend(result.warnings);
           if result.applied || result.skipped {
@@ -861,23 +861,21 @@ impl BridgeControl {
           false
         }
         Err(error) => return Err(BaudChangeError::Failed(error)),
-      }
-    };
+      };
 
-    let elapsed_ms = self.shared.started.elapsed().as_millis();
-    let timestamp = format_elapsed(elapsed_ms);
-    let change = BaudChange {
-      port: side,
-      path: self.shared.path(side).to_string(),
-      previous_baud_rate: previous,
-      baud_rate,
-      applied,
-      warnings,
-      elapsed_ms,
-      timestamp,
-    };
+      let elapsed_ms = self.shared.started.elapsed().as_millis();
+      let timestamp = format_elapsed(elapsed_ms);
+      let change = BaudChange {
+        port: side,
+        path: self.shared.path(side).to_string(),
+        previous_baud_rate: previous,
+        baud_rate,
+        applied,
+        warnings,
+        elapsed_ms,
+        timestamp,
+      };
 
-    {
       let mut log = self.shared.serial_log.lock().expect("log");
       log.push_baud_event(
         side.as_str(),
@@ -887,12 +885,15 @@ impl BridgeControl {
         applied,
         SystemTime::now(),
       );
-    }
+
+      change
+    };
 
     self.shared.logger.info(&format!(
-      "Baud changed port={} path={} from={previous} to={baud_rate} applied={applied}",
+      "Baud changed port={} path={} from={previous} to={baud_rate} applied={}",
       side.as_str(),
       change.path,
+      change.applied,
     ));
 
     Ok(Some(change))
@@ -907,7 +908,7 @@ impl BridgeControl {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
   use std::sync::mpsc::{self, Receiver, Sender};
 
   struct ChanReader {
@@ -1267,6 +1268,31 @@ mod tests {
       }
     }
 
+    struct BlockingSharedReader {
+      shared: Arc<SharedHandle>,
+      long_idle_pending: Mutex<bool>,
+    }
+
+    impl PortReader for BlockingSharedReader {
+      fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let _io = self.shared.io.lock().expect("shared io");
+        let mut pending = self.shared.pending.lock().expect("pending");
+        if pending.is_empty() {
+          let mut long_idle = self.long_idle_pending.lock().expect("long idle");
+          if *long_idle {
+            thread::sleep(BLOCKING_IDLE);
+            *long_idle = false;
+          }
+          return Err(io::Error::new(io::ErrorKind::TimedOut, "idle"));
+        }
+        let count = buf.len().min(pending.len());
+        for slot in buf.iter_mut().take(count) {
+          *slot = pending.remove(0);
+        }
+        Ok(count)
+      }
+    }
+
     struct PollSharedReader {
       shared: Arc<SharedHandle>,
     }
@@ -1330,39 +1356,46 @@ mod tests {
       )
     }
 
-    #[test]
-    fn blocking_shared_read_stalls_peer_write_for_hundreds_of_ms() {
+    fn measure_forward_latency(
+      build_reader: impl FnOnce(Arc<SharedHandle>) -> Box<dyn PortReader>,
+      log_file: &str,
+      seed_pending: Option<u8>,
+    ) -> (Duration, RunningBridge) {
       let shared = Arc::new(SharedHandle {
         io: Mutex::new(()),
         pending: Mutex::new(Vec::new()),
       });
-      let hold = {
-        let shared = Arc::clone(&shared);
-        thread::spawn(move || {
-          let _io = shared.io.lock().expect("shared io");
-          thread::sleep(BLOCKING_IDLE);
-        })
-      };
-      let (computer, mut bridge) = spawn_with_radio_shared(
-        Arc::clone(&shared),
-        Box::new(PollSharedReader {
-          shared: Arc::clone(&shared),
-        }),
-        "sniffer-blocking-stall.json",
-      );
-      thread::sleep(Duration::from_millis(20));
-      computer.read_tx.send(vec![0x01]).unwrap();
+      if let Some(byte) = seed_pending {
+        shared.pending.lock().expect("pending").push(byte);
+      }
+      let reader = build_reader(Arc::clone(&shared));
+      let (computer, bridge) = spawn_with_radio_shared(shared, reader, log_file);
+      thread::sleep(Duration::from_millis(50));
       let started = Instant::now();
+      computer.read_tx.send(vec![0x01]).unwrap();
       let written = computer
         .write_rx
         .recv_timeout(Duration::from_secs(3))
         .expect("forwarded write");
-      hold.join().expect("hold thread");
       assert_eq!(written, vec![0x01]);
+      (started.elapsed(), bridge)
+    }
+
+    #[test]
+    fn blocking_shared_read_stalls_peer_write_for_hundreds_of_ms() {
+      let (elapsed, mut bridge) = measure_forward_latency(
+        |shared| {
+          Box::new(BlockingSharedReader {
+            shared,
+            long_idle_pending: Mutex::new(true),
+          })
+        },
+        "sniffer-blocking-stall.json",
+        None,
+      );
       assert!(
-        started.elapsed() >= Duration::from_millis(700),
-        "expected shared-handle blocking stall, elapsed {:?}",
-        started.elapsed()
+        elapsed >= Duration::from_millis(700),
+        "expected shared-handle blocking stall, elapsed {elapsed:?}"
       );
       bridge.stop();
       let _ = std::fs::remove_file("sniffer-blocking-stall.json");
@@ -1370,39 +1403,14 @@ mod tests {
 
     #[test]
     fn poll_pending_shared_read_forwards_without_long_write_stall() {
-      let shared = Arc::new(SharedHandle {
-        io: Mutex::new(()),
-        pending: Mutex::new(Vec::new()),
-      });
-      let mut computer = ends();
-      let (write_tx, write_rx) = mpsc::channel();
-      let radio = PortEnds {
-        reader: Box::new(PollSharedReader {
-          shared: Arc::clone(&shared),
-        }),
-        writer: Box::new(SharedWriter {
-          shared,
-          tx: write_tx,
-        }),
-      };
-      let mut bridge = RunningBridge::spawn(
-        &config(Duration::ZERO, "sniffer-poll-stall.json"),
-        computer.ends.take(),
-        Some(radio),
-        Logger::quiet(),
-        Arc::new(|_event| {}),
+      let (elapsed, mut bridge) = measure_forward_latency(
+        |shared| Box::new(PollSharedReader { shared }),
+        "sniffer-poll-stall.json",
+        Some(0xaa),
       );
-      thread::sleep(Duration::from_millis(30));
-      computer.read_tx.send(vec![0x02]).unwrap();
-      let started = Instant::now();
-      let written = write_rx
-        .recv_timeout(Duration::from_millis(500))
-        .expect("forwarded write");
-      assert_eq!(written, vec![0x02]);
       assert!(
-        started.elapsed() < Duration::from_millis(250),
-        "poll strategy should avoid ~800ms stall, elapsed {:?}",
-        started.elapsed()
+        elapsed < Duration::from_millis(250),
+        "poll strategy should avoid ~800ms stall, elapsed {elapsed:?}"
       );
       bridge.stop();
       let _ = std::fs::remove_file("sniffer-poll-stall.json");
@@ -1499,6 +1507,38 @@ mod tests {
   }
 
   #[test]
+  fn set_baud_failure_emits_flushed_packet_before_error() {
+    let mut computer = ends();
+    let mut radio = ends_with_fail_baud(true);
+    let packets = Arc::new(Mutex::new(Vec::new()));
+    let collected = Arc::clone(&packets);
+    let on_event: Arc<dyn Fn(BridgeEvent) + Send + Sync> = Arc::new(move |event| {
+      if let BridgeEvent::Packet(packet) = event {
+        collected.lock().expect("packets").push(packet);
+      }
+    });
+    let mut bridge = RunningBridge::spawn(
+      &config(Duration::from_millis(500), "sniffer-baud-packet-err.json"),
+      computer.ends.take(),
+      radio.ends.take(),
+      Logger::quiet(),
+      Arc::clone(&on_event),
+    );
+    let control = bridge.control(on_event);
+    computer.read_tx.send(vec![0x55]).unwrap();
+    thread::sleep(Duration::from_millis(5));
+    assert!(packets.lock().expect("packets").is_empty());
+    let error = control
+      .set_baud(BaudTarget::Radio, 57_600)
+      .expect_err("radio ioctl");
+    assert_eq!(error, BaudChangeError::Failed("ioctl failed".into()));
+    assert_eq!(packets.lock().expect("packets").len(), 1);
+    assert_eq!(packets.lock().expect("packets")[0].data, vec![0x55]);
+    bridge.stop();
+    let _ = std::fs::remove_file("sniffer-baud-packet-err.json");
+  }
+
+  #[test]
   fn radio_baud_failure_emits_no_capture_marker() {
     let mut radio = ends_with_fail_baud(true);
     let on_event: Arc<dyn Fn(BridgeEvent) + Send + Sync> = Arc::new(|_event| {});
@@ -1587,14 +1627,14 @@ mod tests {
       }
     });
     let mut bridge = RunningBridge::spawn(
-      &config(Duration::from_millis(15), "sniffer-baud-order.json"),
+      &config(Duration::from_millis(500), "sniffer-baud-order.json"),
       computer.ends.take(),
       radio.ends.take(),
       Logger::quiet(),
       Arc::clone(&on_event),
     );
     computer.read_tx.send(vec![0xaa]).unwrap();
-    thread::sleep(Duration::from_millis(25));
+    thread::sleep(Duration::from_millis(5));
     bridge
       .control(Arc::clone(&on_event))
       .set_baud(BaudTarget::Radio, 57_600)
@@ -1632,28 +1672,76 @@ mod tests {
     let control = bridge.control(on_event);
     computer.read_tx.send(vec![0x10]).unwrap();
     thread::sleep(Duration::from_millis(20));
+    let baud_wait_started = Instant::now();
     let handle = thread::spawn(move || control.set_baud(BaudTarget::Radio, 57_600).unwrap());
     let _written = write_rx.recv_timeout(Duration::from_secs(1)).unwrap();
     let changes = handle.join().unwrap();
+    assert!(
+      baud_wait_started.elapsed() >= Duration::from_millis(150),
+      "set_baud should wait for the in-progress write, elapsed {:?}",
+      baud_wait_started.elapsed()
+    );
     assert_eq!(changes[0].baud_rate, 57_600);
     assert_eq!(baud_log.lock().expect("baud log")[0], 57_600);
     bridge.stop();
     let _ = std::fs::remove_file("sniffer-baud-write-wait.json");
   }
 
+  struct DropTrackingWriter {
+    inner: ChanWriter,
+    dropped: Arc<AtomicBool>,
+  }
+
+  impl PortWriter for DropTrackingWriter {
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+      self.inner.write_all(buf)
+    }
+
+    fn set_baud_rate(&mut self, baud: u32) -> Result<BaudApplied, String> {
+      self.inner.set_baud_rate(baud)
+    }
+  }
+
+  impl Drop for DropTrackingWriter {
+    fn drop(&mut self) {
+      self.dropped.store(true, Ordering::SeqCst);
+    }
+  }
+
   #[test]
   fn stop_drops_writers_so_baud_changes_fail() {
-    let mut radio = ends_with_baud(None);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (read_tx, read_rx) = mpsc::channel();
+    let (write_tx, write_rx) = mpsc::channel();
+    let radio = PortEnds {
+      reader: Box::new(ChanReader {
+        rx: read_rx,
+        pending: std::collections::VecDeque::new(),
+      }),
+      writer: Box::new(DropTrackingWriter {
+        inner: ChanWriter {
+          tx: write_tx,
+          baud_log: None,
+          write_delay: None,
+        },
+        dropped: Arc::clone(&dropped),
+      }),
+    };
+    let _ = (read_tx, write_rx);
     let on_event: Arc<dyn Fn(BridgeEvent) + Send + Sync> = Arc::new(|_event| {});
     let mut bridge = RunningBridge::spawn(
       &config(Duration::ZERO, "sniffer-baud-stop.json"),
       None,
-      radio.ends.take(),
+      Some(radio),
       Logger::quiet(),
       Arc::clone(&on_event),
     );
     let control = bridge.control(on_event);
     bridge.stop();
+    assert!(
+      dropped.load(Ordering::SeqCst),
+      "radio writer should drop on stop"
+    );
     let error = control
       .set_baud(BaudTarget::Radio, 57_600)
       .expect_err("stopped");
@@ -1663,40 +1751,53 @@ mod tests {
 
   #[test]
   fn baud_change_survives_concurrent_forwarding() {
-    let mut computer = ends();
-    let mut radio = ends_with_baud(None);
-    let on_event: Arc<dyn Fn(BridgeEvent) + Send + Sync> = Arc::new(|_event| {});
-    let mut bridge = RunningBridge::spawn(
-      &config(Duration::ZERO, "sniffer-baud-stress.json"),
-      computer.ends.take(),
-      radio.ends.take(),
-      Logger::quiet(),
-      Arc::clone(&on_event),
-    );
-    let control = bridge.control(on_event);
-    let sender = computer.read_tx.clone();
-    let workers: Vec<_> = (0..4)
-      .map(|idx| {
-        let sender = sender.clone();
-        thread::spawn(move || {
-          for byte in 0..20_u8 {
-            let _ = sender.send(vec![byte + idx]);
-            thread::sleep(Duration::from_millis(2));
-          }
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+
+    let (result_tx, result_rx) = sync_channel(1);
+    thread::spawn(move || {
+      let mut computer = ends();
+      let mut radio = ends_with_baud(None);
+      let on_event: Arc<dyn Fn(BridgeEvent) + Send + Sync> = Arc::new(|_event| {});
+      let mut bridge = RunningBridge::spawn(
+        &config(Duration::ZERO, "sniffer-baud-stress.json"),
+        computer.ends.take(),
+        radio.ends.take(),
+        Logger::quiet(),
+        Arc::clone(&on_event),
+      );
+      let control = bridge.control(on_event);
+      let sender = computer.read_tx.clone();
+      let workers: Vec<_> = (0..4)
+        .map(|idx| {
+          let sender = sender.clone();
+          thread::spawn(move || {
+            for byte in 0..20_u8 {
+              let _ = sender.send(vec![byte + idx]);
+              thread::sleep(Duration::from_millis(2));
+            }
+          })
         })
-      })
-      .collect();
-    let changer = thread::spawn(move || {
-      for baud in [19_200_u32, 38_400, 57_600] {
-        let _ = control.set_baud(BaudTarget::Radio, baud);
-        thread::sleep(Duration::from_millis(5));
+        .collect();
+      let changer = thread::spawn(move || {
+        for baud in [19_200_u32, 38_400, 57_600] {
+          let _ = control.set_baud(BaudTarget::Radio, baud);
+          thread::sleep(Duration::from_millis(5));
+        }
+      });
+      for worker in workers {
+        worker.join().unwrap();
       }
+      changer.join().unwrap();
+      let rate = bridge.stats().radio_baud_rate;
+      bridge.stop();
+      let _ = std::fs::remove_file("sniffer-baud-stress.json");
+      let _ = result_tx.send(rate);
     });
-    for worker in workers {
-      worker.join().unwrap();
+
+    match result_rx.recv_timeout(Duration::from_secs(5)) {
+      Ok(rate) => assert_eq!(rate, 57_600),
+      Err(RecvTimeoutError::Timeout) => panic!("concurrent baud stress hung for 5s"),
+      Err(RecvTimeoutError::Disconnected) => panic!("stress thread exited without result"),
     }
-    changer.join().unwrap();
-    bridge.stop();
-    let _ = std::fs::remove_file("sniffer-baud-stress.json");
   }
 }

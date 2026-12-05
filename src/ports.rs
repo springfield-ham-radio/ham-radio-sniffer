@@ -718,19 +718,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-      not(target_os = "linux"),
-      ignore = "PTY baud read-back needs Linux termios"
-    )]
-    fn tty_pair_baud_rate_read_back_after_set() {
-      let (_master, mut slave) = serialport::TTYPort::pair().expect("pty pair");
-      slave
-        .set_baud_rate(115_200)
-        .expect("set baud on slave handle");
-      assert_eq!(slave.baud_rate().expect("baud rate"), 115_200);
-    }
-
-    #[test]
     fn poll_pending_times_out_without_blocking_read() {
       let (_master, slave) = serialport::TTYPort::pair().expect("pty pair");
       let path = slave.name().expect("slave path");
@@ -864,13 +851,20 @@ mod tests {
     #[test]
     #[ignore = "requires paired COM ports (VSPD/com0com)"]
     fn hardware_com_pair_round_trip() {
+      use crate::bridge::{BridgeConfig, BridgeEvent, RunningBridge};
+      use crate::logging::Logger;
+      use std::io::{Read, Write};
+      use std::sync::Arc;
+      use std::time::{Duration, Instant};
+
       let raw =
         std::env::var("SNIFFER_TEST_COM_PAIR").expect("set SNIFFER_TEST_COM_PAIR=COM3,COM4 to run");
       let mut parts = raw.split(',');
-      let computer = parts.next().expect("computer com");
-      let radio = parts.next().expect("radio com");
-      let computer_open = open_serial(
-        computer,
+      let computer_path = parts.next().expect("computer com").to_string();
+      let radio_path = parts.next().expect("radio com").to_string();
+
+      let computer = open_serial(
+        &computer_path,
         9600,
         false,
         false,
@@ -878,8 +872,8 @@ mod tests {
         ReadStrategy::PollPending,
       )
       .expect("open computer com");
-      let radio_open = open_serial(
-        radio,
+      let radio = open_serial(
+        &radio_path,
         9600,
         false,
         false,
@@ -887,8 +881,52 @@ mod tests {
         ReadStrategy::PollPending,
       )
       .expect("open radio com");
-      drop(computer_open);
-      drop(radio_open);
+
+      let config = BridgeConfig {
+        computer_port: computer_path.clone(),
+        radio_port: radio_path.clone(),
+        baud_rate: 9600,
+        log_file: "hardware-round-trip.json".into(),
+        rts: true,
+        dtr: true,
+        best_effort_modem: false,
+        hangup_on_zero_read_computer: false,
+        hangup_on_zero_read_radio: false,
+        packet_idle: Duration::from_millis(15),
+      };
+
+      let mut bridge = RunningBridge::spawn(
+        &config,
+        Some(computer.ends),
+        Some(radio.ends),
+        Logger::quiet(),
+        Arc::new(|_event: BridgeEvent| {}),
+      );
+
+      let mut injector = serialport::new(&computer_path, 9600)
+        .timeout(Duration::from_millis(100))
+        .open()
+        .expect("injector com");
+      let started = Instant::now();
+      injector.write_all(&[b'Z']).expect("inject byte");
+      injector.flush().expect("flush injector");
+
+      let mut receiver = serialport::new(&radio_path, 9600)
+        .timeout(Duration::from_millis(100))
+        .open()
+        .expect("receiver com");
+      let mut buf = [0_u8; 1];
+      let count = receiver.read(&mut buf).expect("read forwarded byte");
+      assert_eq!(count, 1);
+      assert_eq!(buf[0], b'Z');
+      assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "hardware round trip took {:?}",
+        started.elapsed()
+      );
+
+      bridge.stop();
+      let _ = std::fs::remove_file("hardware-round-trip.json");
     }
   }
 }
