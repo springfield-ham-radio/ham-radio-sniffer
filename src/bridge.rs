@@ -1394,7 +1394,7 @@ mod tests {
         None,
       );
       assert!(
-        elapsed >= Duration::from_millis(700),
+        elapsed >= BLOCKING_IDLE - Duration::from_millis(120),
         "expected shared-handle blocking stall, elapsed {elapsed:?}"
       );
       bridge.stop();
@@ -1657,7 +1657,7 @@ mod tests {
       writer: Box::new(ChanWriter {
         tx: write_tx,
         baud_log: Some(Arc::clone(&baud_log)),
-        write_delay: Some(Duration::from_millis(200)),
+        write_delay: Some(Duration::from_millis(400)),
       }),
     };
     let mut computer = ends();
@@ -1677,7 +1677,7 @@ mod tests {
     let _written = write_rx.recv_timeout(Duration::from_secs(1)).unwrap();
     let changes = handle.join().unwrap();
     assert!(
-      baud_wait_started.elapsed() >= Duration::from_millis(150),
+      baud_wait_started.elapsed() >= Duration::from_millis(300),
       "set_baud should wait for the in-progress write, elapsed {:?}",
       baud_wait_started.elapsed()
     );
